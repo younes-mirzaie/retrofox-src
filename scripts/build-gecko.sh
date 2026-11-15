@@ -3,7 +3,9 @@
 # Run inside MozillaBuild:  C:\mozilla-build\msys2\usr\bin\bash.exe -l /c/rfx/retrofox/scripts/build-gecko.sh [make args]
 set -e
 source /c/rfx/retrofox/scripts/phone-env.sh
-cd /c/rfx/obj-gecko
+# OBJ=/c/rfx/obj-gecko-jit for the JIT build (configure-gecko.sh with JIT=1)
+OBJ=${OBJ:-/c/rfx/obj-gecko}
+cd "$OBJ"
 # No action_cl wrapper in cross builds (see patches/README.md). That wrapper is what writes the
 # .deps/*.pp files for MSVC-style compilers, so clang-cl writes them itself; without them make
 # never rebuilds an object after a header (or a file inside a unified source) changes.
@@ -19,7 +21,7 @@ build "$@"
 if [ $# -eq 0 ]; then
   thunks=/c/rfx/uxp/toolkit/library/RfxVcallThunks.cpp
   before=$(md5sum "$thunks" 2>/dev/null)
-  python3 /c/rfx/retrofox/scripts/vcall-thunks.py C:/rfx/obj-gecko "$(cygpath -m "$thunks")"
+  python3 /c/rfx/retrofox/scripts/vcall-thunks.py "$(cygpath -m "$OBJ")" "$(cygpath -m "$thunks")"
   [ "$before" = "$(md5sum "$thunks")" ] || build
 fi
 # lld writes "local import" pointers (dllimport calls into the same image) without the Thumb bit,

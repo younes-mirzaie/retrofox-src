@@ -1,17 +1,35 @@
-﻿<Page
+<Page
     x:Class="Retrofox.MainPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Background="{ThemeResource PhoneBackgroundBrush}">
 
     <Page.Resources>
-        <!-- Lowercase menu items, as in the phone's app bar menus -->
-        <Style x:Key="MenuItem" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="25.33" />
-            <Setter Property="FontFamily" Value="{ThemeResource PhoneFontFamilySemiLight}" />
-            <Setter Property="Foreground" Value="{ThemeResource PhoneForegroundBrush}" />
-            <Setter Property="Padding" Value="20,9,20,10" />
-        </Style>
+        <ResourceDictionary>
+            <!-- Colours that follow the phone's theme (settings > start+theme): the dark values
+                 under Default, the light ones under Light, as IE's address bar does -->
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Default">
+                    <SolidColorBrush x:Key="RfxFieldBrush" Color="#FFD4D4D4" />
+                    <SolidColorBrush x:Key="RfxFieldTextBrush" Color="#FF333333" />
+                    <SolidColorBrush x:Key="RfxStatusBrush" Color="#E0141414" />
+                    <SolidColorBrush x:Key="RfxStatusTextBrush" Color="#FFFFFFFF" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="RfxFieldBrush" Color="#FFFFFFFF" />
+                    <SolidColorBrush x:Key="RfxFieldTextBrush" Color="#DE000000" />
+                    <SolidColorBrush x:Key="RfxStatusBrush" Color="#E0F2F2F2" />
+                    <SolidColorBrush x:Key="RfxStatusTextBrush" Color="#DE000000" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+            <!-- Lowercase menu items, as in the phone's app bar menus -->
+            <Style x:Key="MenuItem" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="25.33" />
+                <Setter Property="FontFamily" Value="{ThemeResource PhoneFontFamilySemiLight}" />
+                <Setter Property="Foreground" Value="{ThemeResource PhoneForegroundBrush}" />
+                <Setter Property="Padding" Value="20,9,20,10" />
+            </Style>
+        </ResourceDictionary>
     </Page.Resources>
 
     <!-- Laid out like Internet Explorer on Windows Phone 8.1: the page fills the screen and the
@@ -47,6 +65,13 @@
                     <TranslateTransform x:Name="PageShift" />
                 </Image.RenderTransform>
             </Image>
+            <!-- Moves with the page picture: page-colored patches over the picture's own copies
+                 of the fixed and sticky boxes while it moves, so they don't show twice -->
+            <Canvas x:Name="HoleLayer" IsHitTestVisible="False">
+                <Canvas.RenderTransform>
+                    <TranslateTransform x:Name="HoleShift" />
+                </Canvas.RenderTransform>
+            </Canvas>
             <!-- The page's fixed parts (position: fixed headers and bars), held in place while the
                  page moves under them (FIXED) -->
             <Canvas x:Name="FixedLayer" IsHitTestVisible="False" />
@@ -66,10 +91,10 @@
                     Padding="0" BorderThickness="0" Opacity="0" IsHitTestVisible="False"
                     HorizontalAlignment="Right" VerticalAlignment="Top" />
 
-            <Border x:Name="StatusPanel" Background="#E0141414" VerticalAlignment="Center"
+            <Border x:Name="StatusPanel" Background="{ThemeResource RfxStatusBrush}" VerticalAlignment="Center"
                     Margin="24" Padding="20">
                 <StackPanel>
-                    <TextBlock x:Name="StatusText" TextWrapping="Wrap" Foreground="White"
+                    <TextBlock x:Name="StatusText" TextWrapping="Wrap" Foreground="{ThemeResource RfxStatusTextBrush}"
                                FontSize="20" Text="Starting..." />
                     <!-- Shown after a crash or when the engine doesn't come back -->
                     <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
@@ -128,7 +153,7 @@
                     <Grid Grid.Column="1" VerticalAlignment="Center">
                         <TextBox x:Name="UrlBox" InputScope="Url" Margin="0" MinHeight="40" Height="40"
                                  Padding="8,5,40,4" FontSize="20" BorderThickness="0"
-                                 Background="#FFD4D4D4" Foreground="#FF333333"
+                                 Background="{ThemeResource RfxFieldBrush}" Foreground="{ThemeResource RfxFieldTextBrush}"
                                  FontFamily="{ThemeResource PhoneFontFamilyNormal}"
                                  PlaceholderText="browse or search"
                                  IsSpellCheckEnabled="False" IsTextPredictionEnabled="False"
@@ -142,7 +167,7 @@
                               PointerPressed="Tilt_Pressed" PointerReleased="Tilt_Released"
                               PointerExited="Tilt_Released" PointerCaptureLost="Tilt_Released">
                             <TextBlock x:Name="RefreshGlyph" Text="&#xE149;" FontFamily="Segoe UI Symbol"
-                                       FontSize="20" Foreground="#FF1F1F1F"
+                                       FontSize="20" Foreground="{ThemeResource RfxFieldTextBrush}"
                                        HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Grid>
                     </Grid>
@@ -164,7 +189,7 @@
                     </Grid.ColumnDefinitions>
                     <TextBox x:Name="FindBox" Margin="12,0,0,0" VerticalAlignment="Center" MinHeight="40"
                              Height="40" Padding="8,5,8,4" FontSize="20" BorderThickness="0"
-                             Background="#FFD4D4D4" Foreground="#FF333333"
+                             Background="{ThemeResource RfxFieldBrush}" Foreground="{ThemeResource RfxFieldTextBrush}"
                              PlaceholderText="find on page" InputScope="Search"
                              KeyDown="FindBox_KeyDown" />
                     <Grid Grid.Column="1" MinWidth="64" Height="60" Background="Transparent"
@@ -206,11 +231,14 @@
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
-            <StackPanel Margin="20,14,12,12">
+            <!-- Page header (Metro UI skill: WinRT 8.1 header margin 19,12,0,25; app title in caps;
+                 page title lowercase, 57.5 view px Semilight with slightly tight letter spacing) -->
+            <StackPanel Margin="19,12,12,25">
                 <TextBlock x:Name="SheetApp" Text="RETROFOX" FontSize="15"
                            FontFamily="{ThemeResource PhoneFontFamilySemiBold}"
                            Foreground="{ThemeResource PhoneForegroundBrush}" />
-                <TextBlock x:Name="SheetTitle" FontSize="47" Margin="-2,-4,0,0"
+                <TextBlock x:Name="SheetTitle" FontSize="57.5" LineHeight="57.5" Margin="-3,-6,0,0"
+                           LineStackingStrategy="BlockLineHeight" CharacterSpacing="-20"
                            FontFamily="{ThemeResource PhoneFontFamilySemiLight}"
                            Foreground="{ThemeResource PhoneForegroundBrush}" />
             </StackPanel>
@@ -246,8 +274,16 @@
                     <TextBlock Text="Deletes the pages you've visited from recent." FontSize="15"
                                TextWrapping="Wrap" Margin="0,0,0,20"
                                Foreground="{ThemeResource PhoneMidBrush}" />
-                    <Button Content="delete favorites" Click="ClearFavorites_Click" Margin="0,0,0,28" />
-                    <TextBlock Text="About" FontSize="15" Foreground="{ThemeResource PhoneMidBrush}" />
+                    <Button Content="delete favorites" Click="ClearFavorites_Click" Margin="0,0,0,20" />
+                    <ToggleSwitch x:Name="JitSwitch" Header="Faster JavaScript (experimental)"
+                                  Toggled="JitSwitch_Toggled" Margin="0,0,0,0" />
+                    <TextBlock Text="Compiles page scripts to machine code, so busy sites respond sooner. It's new: if pages misbehave or Retrofox closes, turn it off. Takes effect the next time Retrofox starts."
+                               FontSize="15" TextWrapping="Wrap" Margin="0,0,0,28"
+                               Foreground="{ThemeResource PhoneMidBrush}" />
+                    <!-- Group header: lowercase, larger than its content, subtle -->
+                    <TextBlock Text="about" FontSize="25.6" Margin="0,0,0,4"
+                               FontFamily="{ThemeResource PhoneFontFamilySemiLight}"
+                               Foreground="{ThemeResource PhoneMidBrush}" />
                     <TextBlock x:Name="AboutText" TextWrapping="Wrap" FontSize="15" Margin="0,4,0,12"
                                Foreground="{ThemeResource PhoneForegroundBrush}" />
                     <Button Content="license notices" Click="Licenses_Click" Margin="0,0,0,4" />
@@ -307,7 +343,7 @@
                     </Grid>
                 </PivotItem>
                 <PivotItem Header="other" Margin="20,0,12,0">
-                    <TextBlock Text="Tabs open on your other devices would show up here. Retrofox keeps tabs on this phone only."
+                    <TextBlock Text="Tabs from your other phones and PCs would show up here. Retrofox keeps tabs on this phone only."
                                FontSize="20" TextWrapping="Wrap" Foreground="{ThemeResource PhoneMidBrush}" />
                 </PivotItem>
             </Pivot>

@@ -1,0 +1,46 @@
+diff --git a/widget/retrofox/RetrofoxFrame.h b/widget/retrofox/RetrofoxFrame.h
+--- a/widget/retrofox/RetrofoxFrame.h
++++ b/widget/retrofox/RetrofoxFrame.h
+@@ -63,6 +63,9 @@
+ void DispatchRetrofoxKey(uint32_t aVirtualKey);
+ // Typed text (UTF-16), one keypress per character.
+ void DispatchRetrofoxText(const char16_t* aText, uint32_t aLength);
++// Typed text (UTF-16) inserted at once, as a composition commit (compositionstart, then one
++// input for the whole string): a burst of typing costs the page one update, not one per letter.
++void DispatchRetrofoxTextCommit(const char16_t* aText, uint32_t aLength);
+ 
+ // Called (main thread) when a text field gains or loses focus, so the app can show or hide the
+ // software keyboard.
+diff --git a/widget/retrofox/nsWindow.cpp b/widget/retrofox/nsWindow.cpp
+--- a/widget/retrofox/nsWindow.cpp
++++ b/widget/retrofox/nsWindow.cpp
+@@ -720,6 +720,29 @@
+ }
+ 
+ void
++DispatchRetrofoxTextCommit(const char16_t* aText, uint32_t aLength)
++{
++  LayoutDeviceIntPoint pt = sLastPointer;
++  RefPtr<nsWindow> target = TargetAt(pt);
++  if (!target || !aLength) {
++    return;
++  }
++  // IMEStateManager starts a TextComposition on compositionstart; the commit then inserts the
++  // whole string as one change (compositionupdate, input, compositionend)
++  nsEventStatus status;
++  WidgetCompositionEvent start(true, eCompositionStart, target);
++  start.mTime = PR_IntervalNow();
++  target->DispatchEvent(&start, status);
++  if (target->Destroyed()) {
++    return;
++  }
++  WidgetCompositionEvent commit(true, eCompositionCommit, target);
++  commit.mTime = PR_IntervalNow();
++  commit.mData.Assign(aText, aLength);
++  target->DispatchEvent(&commit, status);
++}
++
++void
+ SetRetrofoxTextFocusCallback(RetrofoxTextFocusCallback aCallback)
+ {
+   sTextFocusCallback = aCallback;

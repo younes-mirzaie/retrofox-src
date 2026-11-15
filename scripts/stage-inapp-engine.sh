@@ -4,7 +4,8 @@
 # app, so the loader finds xul.dll and its DLLs there. Libraries from the latest build (dist/bin),
 # the rest (omni.ja, platform.ini, dictionaries) from the last package (dist/xulrunner).
 set -e
-OBJ=/c/rfx/obj-gecko/dist
+# GECKO=/c/rfx/obj-gecko-jit for the engine built with the JIT (configure-gecko.sh JIT=1)
+OBJ=${GECKO:-/c/rfx/obj-gecko}/dist
 OUT=/c/rfx/inapp-engine
 rm -rf "$OUT"
 mkdir -p "$OUT"

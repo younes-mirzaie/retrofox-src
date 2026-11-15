@@ -369,6 +369,24 @@ void Server::SendFixed(const std::vector<int32_t>& rects)
     SendMsg(kFixed, p.data(), p.size());
 }
 
+void Server::SendField(int32_t x, int32_t y, int32_t w, int32_t h, int32_t fontPx, uint8_t flags,
+                       const std::string* text)
+{
+    if (!Connected())
+        return;
+    // i16 x, y, w, h, u16 font px, u8 flags (1 password, 2 has text), then the UTF-8 text
+    std::vector<uint8_t> p(11 + (text ? text->size() : 0));
+    wr16(p.data(), uint16_t(int16_t(x)));
+    wr16(p.data() + 2, uint16_t(int16_t(y)));
+    wr16(p.data() + 4, uint16_t(int16_t(w)));
+    wr16(p.data() + 6, uint16_t(int16_t(h)));
+    wr16(p.data() + 8, uint16_t(fontPx));
+    p[10] = uint8_t(flags | (text ? 2 : 0));
+    if (text && !text->empty())
+        memcpy(p.data() + 11, text->data(), text->size());
+    SendMsg(kField, p.data(), p.size());
+}
+
 void Server::SendTabs(const std::string& json)
 {
     if (Connected())

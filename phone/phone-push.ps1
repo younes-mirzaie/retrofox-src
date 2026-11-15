@@ -1,11 +1,18 @@
 # Copies files to the USB-connected Lumia over MTP, into Phone\Documents\retrofox.
 # On the phone that folder is C:\Data\Users\Public\Documents\retrofox.
-# Usage: .\phone-push.ps1 build\js.exe build\test.js
+# Usage: .\phone-push.ps1 build\js.exe build\test.js [-PhoneIp 192.168.1.20] [-Port 9999]
 #
 # MTP's view of the phone is cached and reports an existing file name as "done" before an
 # overwrite lands. So each file goes up under a unique temporary name, its size is checked
 # on the phone over telnet, and only then is it renamed into place.
-param([Parameter(Mandatory = $true, ValueFromRemainingArguments = $true)][string[]]$Files)
+[CmdletBinding(PositionalBinding = $false)]
+param(
+    [Parameter(Mandatory = $true, ValueFromRemainingArguments = $true)][string[]]$Files,
+    # Telnet target for the size checks (default: phone-cmd.ps1's, RETROFOX_PHONE_IP and port 23).
+    # Some phones only have CMD Injector's own shell on 9999.
+    [string]$PhoneIp = $env:RETROFOX_PHONE_IP,
+    [int]$Port = 23
+)
 $ErrorActionPreference = "Stop"
 
 $shell = New-Object -ComObject Shell.Application
@@ -34,7 +41,7 @@ function Wait-For($what, $test, $seconds = 120) {
 
 # File size on the phone (via telnet), or -1 if it isn't there
 function Get-PhoneSize($name) {
-    $out = & "$PSScriptRoot\phone-cmd.ps1" -IdleMs 1500 "for %I in (`"$phoneDir\$name`") do @echo SIZE=%~zI"
+    $out = & "$PSScriptRoot\phone-cmd.ps1" -PhoneIp $PhoneIp -Port $Port -IdleMs 1500 "for %I in (`"$phoneDir\$name`") do @echo SIZE=%~zI"
     $m = [regex]::Match(($out -join "`n"), 'SIZE=(\d+)')
     if ($m.Success) { [long]$m.Groups[1].Value } else { -1 }
 }
@@ -56,7 +63,7 @@ foreach ($f in $Files) {
 
     (Get-Child (Get-Docs) 'retrofox').GetFolder.CopyHere((Join-Path $stage $tmp), 0x10)
     Wait-For "$name on the phone" { (Get-PhoneSize $tmp) -eq $size }
-    & "$PSScriptRoot\phone-cmd.ps1" -IdleMs 1500 "move /y `"$phoneDir\$tmp`" `"$phoneDir\$name`"" | Out-Null
+    & "$PSScriptRoot\phone-cmd.ps1" -PhoneIp $PhoneIp -Port $Port -IdleMs 1500 "move /y `"$phoneDir\$tmp`" `"$phoneDir\$name`"" | Out-Null
     if ((Get-PhoneSize $name) -ne $size) { throw "Copy of $name didn't land on the phone" }
 
     Remove-Item (Join-Path $stage $tmp)

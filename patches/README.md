@@ -168,12 +168,29 @@ the position: fixed ones; the app holds them in place while it pans the picture.
 
 ## uxp-partial-paint.patch
 
-The phone widget (`widget/retrofox`) redraws only what Gecko invalidated, clipped to that
-rectangle, instead of the whole window on every paint; its surface keeps the last frame, so the
-rest is already there. Layout runs for every window first (`WillPaintTree`), so what that
-invalidates is part of the same paint. `SetRetrofoxFullPaint(true)` (rfxengine `--full-paint`)
-redraws everything, as before, to compare. `TakeRetrofoxPaintStats` reports how many paints ran,
-their total time and the share of the screen they redrew (the engine logs it every 5 s). Apply it
-last, on top of the others:
+The phone widget (`widget/retrofox`) gets paint timing and an optional clipped redraw.
+`TakeRetrofoxPaintStats` reports how many paints ran, their total time and the share of the
+screen they changed (the engine logs it every 5 s). By default every paint redraws the whole
+window (1-2 ms on light pages, about 30 ms on heavy ones). Gecko works out what changed on this
+widget only while it paints, so a paint clipped to what was invalidated before it leaves moved
+content stale. `SetRetrofoxFullPaint(false)` (rfxengine `--partial-paint`) clips anyway, for
+experiments only. The changed area the app copies covers what was invalidated before and during
+the paint. Layout runs for every window first (`WillPaintTree`). Apply it last, on top of the
+others:
 
     git -C mozilla/uxp apply --ignore-whitespace ../../patches/uxp-partial-paint.patch
+
+## uxp-media-queries.patch
+
+Media query fixes for current sites:
+- `(prefers-reduced-motion: no-preference)` matches when motion isn't reduced. UXP returned an
+  empty value then, so neither keyword matched and sites that run animations only with
+  "no-preference" (parallax, scroll effects) never ran them. Bare `(prefers-reduced-motion)`
+  stays false then.
+- Media Queries 4 ranges that start with the value, for length features: `(40em <= width)`,
+  `(40em <= width < 64em)`, `(64em > width >= 40em)`. Each side becomes one expression of the
+  query. (`(width < 64em)` already worked.)
+
+Apply it after the others:
+
+    git -C mozilla/uxp apply --ignore-whitespace ../../patches/uxp-media-queries.patch

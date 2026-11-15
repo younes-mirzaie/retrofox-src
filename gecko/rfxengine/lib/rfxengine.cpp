@@ -32,6 +32,11 @@
 #include "nsComponentManagerUtils.h"
 #include "nsIAppShell.h"
 #include "nsIBaseWindow.h"
+#include "nsIConsoleListener.h"
+#include "nsIConsoleMessage.h"
+#include "nsIConsoleService.h"
+#include "nsIScriptError.h"
+#include "nsXPIDLString.h"
 #include "nsIDirectoryService.h"
 #include "nsIDocShell.h"
 #include "nsIEmbeddingSiteWindow.h"
@@ -52,6 +57,10 @@
 #include "nsPresContext.h"
 #include "nsIFrame.h"
 #include "nsIContent.h"
+#include "nsFocusManager.h"
+#include "nsIDOMElement.h"
+#include "nsIDOMHTMLInputElement.h"
+#include "nsIDOMHTMLTextAreaElement.h"
 #include "StickyScrollContainer.h"
 #include "nsStyleStruct.h"
 #include "gfxContext.h"
@@ -69,6 +78,7 @@
 
 #include "RetrofoxFrame.h"
 #include "rfxview.h"
+#include "execprobe.h"
 
 using namespace mozilla;
 using namespace mozilla::widget;
@@ -88,6 +98,66 @@ Log(const char* aFormat, ...)
   fflush(stdout);
   va_end(ap);
 }
+
+// Pages' console messages and script errors in the engine log ("console: ..."), so a site that
+// stalls (a spinner that never goes) shows why. Only content messages (chrome ones already print
+// as "JavaScript error"); at most 400 per run and 600 characters each, so a noisy page can't
+// fill the phone's log.
+class RfxConsoleListener final : public nsIConsoleListener
+{
+public:
+  NS_DECL_ISUPPORTS
+
+  NS_IMETHOD Observe(nsIConsoleMessage* aMessage) override
+  {
+    static int sCount = 0;
+    if (!aMessage || sCount >= 400) {
+      return NS_OK;
+    }
+    nsCOMPtr<nsIScriptError> error = do_QueryInterface(aMessage);
+    nsAutoString text;
+    if (error) {
+      nsXPIDLCString category;
+      error->GetCategory(getter_Copies(category));
+      if (category.EqualsLiteral("chrome javascript") || category.EqualsLiteral("XPConnect JavaScript") ||
+          category.EqualsLiteral("chrome registration")) {
+        return NS_OK;
+      }
+      uint32_t flags = 0, line = 0;
+      error->GetFlags(&flags);
+      error->GetLineNumber(&line);
+      nsAutoString msg, file;
+      error->GetErrorMessage(msg);
+      error->GetSourceName(file);
+      text.Append((flags & nsIScriptError::warningFlag) ? u"warning: " : u"error: ");
+      text.Append(msg);
+      text.Append(u" (");
+      text.Append(file);
+      text.Append(u":");
+      text.AppendInt(line);
+      text.Append(u")");
+    } else {
+      nsXPIDLString msg;
+      aMessage->GetMessageMoz(getter_Copies(msg));
+      text.Assign(msg);
+    }
+    NS_ConvertUTF16toUTF8 utf8(text);
+    if (utf8.Length() > 600) {
+      utf8.Truncate(600);
+      utf8.AppendLiteral("...");
+    }
+    Log("console: %s", utf8.get());
+    if (++sCount == 400) {
+      Log("console: (no more console messages this run)");
+    }
+    return NS_OK;
+  }
+
+private:
+  ~RfxConsoleListener() {}
+};
+
+NS_IMPL_ISUPPORTS(RfxConsoleListener, nsIConsoleListener)
 
 // Tells the watchdog (main.cpp) the main loop is still going: it passes an event handle in
 // RFXENGINE_HEARTBEAT and restarts an engine that stops signalling it (a hung page, a deadlock)
@@ -195,7 +265,8 @@ public:
   bool GetRootScroll(int32_t* aX, int32_t* aY, int32_t* aMaxX, int32_t* aMaxY);
   // Draws a rectangle of the page (physical pixels from the page's top left, whatever is on
   // screen) into aOut as BGRA rows; for the strips the app shows while panning
-  bool RenderStrip(int32_t aX, int32_t aY, int32_t aW, int32_t aH, std::vector<uint8_t>& aOut);
+  bool RenderStrip(int32_t aX, int32_t aY, int32_t aW, int32_t aH, std::vector<uint8_t>& aOut,
+                   bool aSyncImages);
   // The on-screen rectangles (x, y, w, h, physical pixels) of the page's position: fixed boxes
   void GetFixedRects(std::vector<int32_t>& aOut);
 
@@ -398,7 +469,8 @@ RfxBrowser::GetFixedRects(std::vector<int32_t>& aOut)
 }
 
 bool
-RfxBrowser::RenderStrip(int32_t aX, int32_t aY, int32_t aW, int32_t aH, std::vector<uint8_t>& aOut)
+RfxBrowser::RenderStrip(int32_t aX, int32_t aY, int32_t aW, int32_t aH, std::vector<uint8_t>& aOut,
+                        bool aSyncImages)
 {
   using namespace mozilla::gfx;
   nsCOMPtr<nsIDocShell> docShell = do_GetInterface(mBrowser);
@@ -422,12 +494,14 @@ RfxBrowser::RenderStrip(int32_t aX, int32_t aY, int32_t aW, int32_t aH, std::vec
   ctx->SetMatrix(gfxMatrix::Scaling(scale, scale));
   nsRect rect(presContext->DevPixelsToAppUnits(aX), presContext->DevPixelsToAppUnits(aY),
               presContext->DevPixelsToAppUnits(aW), presContext->DevPixelsToAppUnits(aH));
-  // The page as if not scrolled, so the rectangle is in page coordinates; images that aren't
-  // decoded yet are left for later rather than decoded now
+  // The page as if not scrolled, so the rectangle is in page coordinates. Images that aren't
+  // decoded yet are decoded now (aSyncImages, while idle) or left for later (while moving).
   uint32_t flags = nsIPresShell::RENDER_IGNORE_VIEWPORT_SCROLLING |
                    nsIPresShell::RENDER_DOCUMENT_RELATIVE |
-                   nsIPresShell::RENDER_ASYNC_DECODE_IMAGES |
                    nsIPresShell::RENDER_DRAWWINDOW_NOT_FLUSHING;
+  if (!aSyncImages) {
+    flags |= nsIPresShell::RENDER_ASYNC_DECODE_IMAGES;
+  }
   nsresult rv = presShell->RenderDocument(rect, flags, NS_RGB(255, 255, 255), ctx);
   return NS_SUCCEEDED(rv);
 }
@@ -895,9 +969,100 @@ public:
       mBrowser->Command(aCommand);
     }
   }
+  // Finger moves are coalesced: only the latest position goes to the page, once per engine turn
+  // (FlushPendingMove, before Gecko's events run). The app sends one per display frame, and a
+  // page that follows the finger in script (a swipe panel's touchmove, which often forces a
+  // layout) can't keep up with that without a JIT: the moves queued up and the panel trailed
+  // behind the finger. Down, up and cancel send the pending move first, so the order holds.
+  bool mMovePending = false;
+  int mMoveX = 0, mMoveY = 0;
+
+  void FlushPendingMove()
+  {
+    if (mMovePending) {
+      mMovePending = false;
+      ++mInput.movesOut;
+      DispatchRetrofoxPointer(eRetrofoxPointerMove, mMoveX, mMoveY);
+      // Who has the drag, when it changes (2 the browser scrolls, 3 the page handles it)
+      RetrofoxGesture g = GetRetrofoxGesture();
+      if (int(g) != mInput.lastGesture) {
+        mInput.lastGesture = int(g);
+        Log("gesture: %s", g == eRetrofoxGesturePage ? "the page handles the drag" :
+                           g == eRetrofoxGestureUndecided ? "undecided" : "the browser scrolls");
+      }
+    }
+  }
+
+  // What came in and what went to the page, logged every 5 s while input arrives: how much the
+  // coalescing saves, and how long the page's own handlers took
+  struct {
+    int movesIn = 0, movesOut = 0, textIn = 0, textOut = 0, keys = 0, scrolls = 0;
+    int lastGesture = -1;
+    double inputMs = 0;
+    PRIntervalTime since = PR_IntervalNow();
+  } mInput;
+
+  void ReportInput()
+  {
+    if (PR_IntervalToMilliseconds(PR_IntervalNow() - mInput.since) < 5000) {
+      return;
+    }
+    if (mInput.movesIn || mInput.textIn || mInput.keys || mInput.scrolls) {
+      Log("  input: %d finger moves in, %d to the page; %d text in, %d to the page; %d keys; "
+          "%d scroll turns; %.0f ms in the page's input handlers",
+          mInput.movesIn, mInput.movesOut, mInput.textIn, mInput.textOut, mInput.keys,
+          mInput.scrolls, mInput.inputMs);
+    }
+    int g = mInput.lastGesture;
+    mInput = decltype(mInput)();
+    mInput.lastGesture = g;
+  }
+
+  // Typed text waits for the engine's next turn like finger moves: everything typed meanwhile
+  // goes to the page together. One character goes as keys (keydown, keypress, keyup), as before;
+  // several go as one composition commit, so a page that re-renders on every input (Instagram)
+  // does that once for the burst instead of once per letter.
+  std::u16string mPendingText;
+
+  void FlushPendingText()
+  {
+    if (mPendingText.empty()) {
+      return;
+    }
+    std::u16string text;
+    text.swap(mPendingText);
+    ++mInput.textOut;
+    if (text.size() == 1) {
+      DispatchRetrofoxText(text.data(), 1);
+    } else {
+      DispatchRetrofoxTextCommit(text.data(), uint32_t(text.size()));
+    }
+  }
+
+  // Before Gecko's events each turn: the input that waited, in order (text, then the move)
+  void FlushPendingInput()
+  {
+    LARGE_INTEGER t0, t1, f;
+    QueryPerformanceCounter(&t0);
+    FlushPendingText();
+    FlushPendingMove();
+    QueryPerformanceCounter(&t1);
+    QueryPerformanceFrequency(&f);
+    mInput.inputMs += double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(f.QuadPart);
+    ReportInput();
+  }
+
   void OnPointer(uint8_t aAction, int aX, int aY) override
   {
     mLastInput = PR_IntervalNow();
+    if (aAction == rfxview::kPointerMove) {
+      ++mInput.movesIn;
+      mMovePending = true;
+      mMoveX = aX;
+      mMoveY = aY;
+      return;
+    }
+    FlushPendingMove();
     RetrofoxPointerAction a = aAction == rfxview::kPointerDown ? eRetrofoxPointerDown :
                               aAction == rfxview::kPointerUp ? eRetrofoxPointerUp :
                               eRetrofoxPointerMove;
@@ -946,6 +1111,7 @@ public:
     }
     int32_t x0, y0, x1, y1, maxX, maxY;
     bool before = mBrowser && mBrowser->GetRootScroll(&x0, &y0, &maxX, &maxY);
+    ++mInput.scrolls;
     DispatchRetrofoxScroll(aDX, aDY);
     mScroll.appliedX += aDX;
     mScroll.appliedY += aDY;
@@ -966,14 +1132,16 @@ public:
   {
     if (aAction == 0) {   // the whole down/press/up sequence goes out on "down"
       Log("key %u", unsigned(aVirtualKey));
+      FlushPendingText();   // typed text first, then Backspace or Enter
+      ++mInput.keys;
       DispatchRetrofoxKey(aVirtualKey);
     }
   }
   void OnText(const std::string& aUtf8) override
   {
-    Log("text \"%s\"", aUtf8.c_str());
+    ++mInput.textIn;
     NS_ConvertUTF8toUTF16 text(aUtf8.c_str(), aUtf8.size());
-    DispatchRetrofoxText(text.get(), text.Length());
+    mPendingText.append(text.get(), text.Length());
   }
   void OnDisconnect() override { Log("app disconnected"); }
   void OnLog(const std::string& aUtf8) override { Log("app: %s", aUtf8.c_str()); }
@@ -1060,13 +1228,86 @@ RetrofoxFrameUnlock()
   }
 }
 
+// The focused text field, for FIELD: the app shows its own text box over it so typed letters
+// appear at once. Its text box (content rect) on the surface, font size, text and whether it's a
+// password. False when nothing suitable has focus (no field, or an editable region).
+static bool sTextFocused = false;
+static bool sFieldSent = false;
+
+static bool
+GetFocusedField(int32_t* aX, int32_t* aY, int32_t* aW, int32_t* aH, int32_t* aFontPx,
+                bool* aPassword, nsAString& aText)
+{
+  nsFocusManager* fm = nsFocusManager::GetFocusManager();
+  if (!fm) {
+    return false;
+  }
+  nsCOMPtr<nsIDOMElement> domEl;
+  fm->GetFocusedElement(getter_AddRefs(domEl));
+  nsCOMPtr<nsIContent> content = do_QueryInterface(domEl);
+  if (!content) {
+    return false;
+  }
+  nsIFrame* frame = content->GetPrimaryFrame();
+  if (!frame) {
+    return false;
+  }
+  *aPassword = false;
+  nsCOMPtr<nsIDOMHTMLInputElement> input = do_QueryInterface(domEl);
+  nsCOMPtr<nsIDOMHTMLTextAreaElement> area = do_QueryInterface(domEl);
+  if (input) {
+    nsAutoString type;
+    input->GetType(type);
+    *aPassword = type.LowerCaseEqualsLiteral("password");
+    input->GetValue(aText);
+  } else if (area) {
+    area->GetValue(aText);
+  } else {
+    return false;
+  }
+  nsPresContext* pc = frame->PresContext();
+  nsRect screen = frame->GetScreenRectInAppUnits();
+  nsRect box = frame->GetContentRectRelativeToSelf() + screen.TopLeft();
+  nsIntRect px = box.ToNearestPixels(pc->AppUnitsPerDevPixel());
+  *aX = px.x;
+  *aY = px.y;
+  *aW = px.width;
+  *aH = px.height;
+  *aFontPx = pc->AppUnitsToDevPixels(frame->StyleFont()->mFont.size);
+  return px.width > 0 && px.height > 0;
+}
+
+
 static void
 OnTextFocus(bool aFocused)
 {
+  sTextFocused = aFocused;
+  sFieldSent = false;
   Log("text field %s", aFocused ? "focused: keyboard on" : "blurred: keyboard off");
   if (sServer) {
     sServer->SendFocus(aFocused);
   }
+}
+
+// ---- JIT step 0 ----
+
+static void
+ExecProbeLog(const char* aLine)
+{
+  Log("jitprobe: %s", aLine);
+}
+
+// Can this process make memory executable and run code in it (jit/execprobe/execprobe.h)? The
+// app calls it in its own process when about:jitprobe is opened, and shows the result. Returns
+// the mask of the methods that worked; aOut gets one line per step. Each step is also logged
+// before it runs, so a fault on a call still leaves the last line in the log.
+extern "C" __declspec(dllexport) int32_t
+RetrofoxExecProbe(char* aOut, int32_t aLen)
+{
+  if (!aOut || aLen < 64) {
+    return -1;
+  }
+  return RfxExecProbe(aOut, size_t(aLen), ExecProbeLog);
 }
 
 // ---- Startup ----
@@ -1106,6 +1347,11 @@ WriteUserJs(nsIFile* aProfile)
   fwrite(kUserJs, 1, sizeof(kUserJs) - 1, f);
   fclose(f);
 }
+
+// The phone's theme, from the app (--dark): what prefers-color-scheme tells pages
+static bool sDarkTheme = false;
+// The app's experimental JIT setting (--jit), applied in SetPrefs
+static bool sJit = false;
 
 static void
 SetPrefs(int aScalePercent)
@@ -1158,6 +1404,24 @@ SetPrefs(int aScalePercent)
   Preferences::SetBool("network.manage-offline-status", false);
   // A failed load shows an error page instead of an alert (an embedding has no dialogs)
   Preferences::SetBool("browser.xul.error_pages.enabled", true);
+  // Slow-script limit 120 s instead of 10. Without a JIT the phone runs big site bundles
+  // (Instagram, microsoft.com, BBC) for more than 10 s in one go; Gecko then asks to show its
+  // "unresponsive script" dialog, which an embedding can't (nsPrompter fails), and kills the
+  // script halfway. Instagram stayed on its splash logo that way. A real endless loop is still
+  // stopped, after two minutes, so the engine can't hang for good.
+  Preferences::SetInt("dom.max_script_run_time", 120);
+  Preferences::SetInt("dom.max_chrome_script_run_time", 120);
+  // prefers-color-scheme follows the phone's theme (UXP: 1 light, 2 dark)
+  Preferences::SetInt("browser.display.prefers_color_scheme", sDarkTheme ? 2 : 1);
+  // "Faster JavaScript (experimental)" in the app (--jit): SpiderMonkey's Baseline JIT and
+  // native regexps, translated to Thumb-2 (notes/jit-thumb2-plan.md). Ion, asm.js and wasm
+  // stay off. In an engine built without the JIT these prefs do nothing.
+  Preferences::SetBool("javascript.options.baselinejit", sJit);
+  Preferences::SetBool("javascript.options.native_regexp", sJit);
+  Preferences::SetBool("javascript.options.ion", false);
+  Preferences::SetBool("javascript.options.asmjs", false);
+  Preferences::SetBool("javascript.options.wasm", false);
+  printf("rfxengine: JavaScript JIT %s\n", sJit ? "on (Baseline)" : "off (interpreter)");
 }
 
 static bool
@@ -1362,12 +1626,19 @@ RetrofoxEngineMain(int argc, char** argv)
       port = uint16_t(atoi(argv[++i]));
     } else if (!strcmp(argv[i], "--home") && i + 1 < argc) {
       home = argv[++i];
-    } else if (!strcmp(argv[i], "--full-paint")) {
-      // Redraw the whole screen on every paint, as before 0.3.5 (to compare)
-      SetRetrofoxFullPaint(true);
+    } else if (!strcmp(argv[i], "--dark")) {
+      // The phone is in the dark theme: pages' prefers-color-scheme says dark (SetPrefs)
+      sDarkTheme = true;
+    } else if (!strcmp(argv[i], "--jit")) {
+      // Settings > Faster JavaScript (experimental): Baseline JIT on (SetPrefs)
+      sJit = true;
+    } else if (!strcmp(argv[i], "--partial-paint")) {
+      // Experiment: redraw only what was invalidated before the paint (leaves moved content
+      // stale on this widget, see nsWindow.cpp); the default redraws everything (1-2 ms)
+      SetRetrofoxFullPaint(false);
     } else {
       printf("usage: rfxengine [--port N] [--home URL] [--gre DIR] [--profile DIR] [--log FILE]"
-             " [--in-app] [--full-paint] | --shot URL out.bmp\n");
+             " [--in-app] [--dark] [--jit] [--partial-paint] | --shot URL out.bmp\n");
       return 2;
     }
   }
@@ -1447,6 +1718,12 @@ RetrofoxEngineMain(int argc, char** argv)
   Log("profile");
   XRE_NotifyProfile();
   SetPrefs(link.mScale);
+  {
+    nsCOMPtr<nsIConsoleService> console = do_GetService(NS_CONSOLESERVICE_CONTRACTID);
+    if (console) {
+      console->RegisterListener(new RfxConsoleListener());
+    }
+  }
 
   {
     // The app shell hooks the main thread's event loop (widget/retrofox/nsAppShell)
@@ -1519,6 +1796,7 @@ RetrofoxEngineMain(int argc, char** argv)
       ++stats.loops;
       // Run Gecko for up to 16 ms, then paint and talk to the app
       double t0 = nowMs();
+      link.FlushPendingInput();
       link.ApplyPendingScroll();
       NS_ProcessPendingEvents(thread, PR_MillisecondsToInterval(16));
       double t1 = nowMs();
@@ -1559,15 +1837,10 @@ RetrofoxEngineMain(int argc, char** argv)
         lastSerial = frame.mSerial;
         server.Invalidate(frame.mDirtyX, frame.mDirtyY, frame.mDirtyWidth, frame.mDirtyHeight);
       }
-      if (haveFrame) {
-        rfxview::Surface s = { frame.mData, frame.mWidth, frame.mHeight, frame.mStride };
-        double t2 = nowMs();
-        if (server.SendFrameIfReady(s)) {
-          ++stats.frames;
-        }
-        stats.sendMs += nowMs() - t2;
-      }
-      // After the frame: where the page is scrolled in what was just painted
+      // Before the frame: where the page is scrolled in what was just painted, and its fixed
+      // boxes. While a frame is waiting to go, rfxview stamps these with that frame's serial, so
+      // the app has them when the pixels arrive and shows both at once. (Sent after the frame,
+      // the app drew the new pixels at the old scroll position for a moment: ghosted text.)
       RfxBrowser* active = link.mBrowser;
       rfxview::ScrollInfo scroll = link.mScroll;
       if (active->GetRootScroll(&scroll.x, &scroll.y, &scroll.maxX, &scroll.maxY)) {
@@ -1588,6 +1861,34 @@ RetrofoxEngineMain(int argc, char** argv)
           Log("fixed parts:%s", list.empty() ? " none" : list.c_str());
         }
       }
+      if (haveFrame) {
+        rfxview::Surface s = { frame.mData, frame.mWidth, frame.mHeight, frame.mStride };
+        double t2 = nowMs();
+        if (server.SendFrameIfReady(s)) {
+          ++stats.frames;
+        }
+        stats.sendMs += nowMs() - t2;
+      }
+      // The focused text field's place (and its text, once after it's focused), for the app's
+      // own text box over it
+      if (sTextFocused) {
+        static int32_t sFx, sFy, sFw, sFh, sFfont;
+        int32_t fx, fy, fw, fh, ffont;
+        bool password;
+        nsAutoString text;
+        if (GetFocusedField(&fx, &fy, &fw, &fh, &ffont, &password, text)) {
+          if (!sFieldSent) {
+            // A password's text never leaves the engine: the app only needs to know it's one
+            NS_ConvertUTF16toUTF8 utf8(password ? EmptyString() : text);
+            std::string value(utf8.get(), utf8.Length());
+            server.SendField(fx, fy, fw, fh, ffont, password ? 1 : 0, password ? nullptr : &value);
+            sFieldSent = true;
+          } else if (fx != sFx || fy != sFy || fw != sFw || fh != sFh || ffont != sFfont) {
+            server.SendField(fx, fy, fw, fh, ffont, password ? 1 : 0, nullptr);
+          }
+          sFx = fx; sFy = fy; sFw = fw; sFh = fh; sFfont = ffont;
+        }
+      }
       // Strips: the page just below and above the screen, drawn while nothing else is going on
       // (no input for a moment, the app has every frame, the page has loaded), so the app has
       // something to show at once when the finger moves the page (STRIP). One per loop.
@@ -1603,32 +1904,66 @@ RetrofoxEngineMain(int argc, char** argv)
           sStripPage = active;
           sBelowY = sAboveY = sStripX = -1;
         }
+        static int32_t sBelowEnd = -1, sAboveEnd = -1;   // where the strips end, page y
+        static int32_t sLastAppliedY = 0, sDir = 0;         // the way the page last moved
+        if (link.mScroll.appliedY != sLastAppliedY) {
+          sDir = link.mScroll.appliedY > sLastAppliedY ? 1 : -1;
+          sLastAppliedY = link.mScroll.appliedY;
+        }
         static const bool kStrips = true;
-        bool quiet = kStrips && PR_IntervalToMilliseconds(PR_IntervalNow() - link.mLastInput) > 250 &&
-                     !server.FramesInFlight() && !active->Loading() && haveFrame;
-        if (quiet && w > 0 && h > 0 && active->GetRootScroll(&sx, &sy, &maxX, &maxY)) {
+        bool ready = kStrips && !server.FramesInFlight() && !active->Loading() && haveFrame;
+        bool quiet = ready && PR_IntervalToMilliseconds(PR_IntervalNow() - link.mLastInput) > 250;
+        // Moving (a pan or a flick): draw ahead the way it goes, once the app has every frame,
+        // so the page is there before it scrolls into view (Fennec's displayport does the same
+        // with its velocity-skewed margins). At most every 120 ms, so frames keep coming.
+        bool moving = ready && !quiet && sDir != 0 &&
+                      PR_IntervalToMilliseconds(PR_IntervalNow() - sStripTime) > 120;
+        if ((quiet || moving) && w > 0 && h > 0 && active->GetRootScroll(&sx, &sy, &maxX, &maxY)) {
           // The page changed under the strips (something repainted without scrolling): draw
           // them again, but not more often than every 2 s (animations)
-          if (haveFrame && frame.mSerial != sStripSerial &&
+          if (quiet && haveFrame && frame.mSerial != sStripSerial &&
               PR_IntervalToMilliseconds(PR_IntervalNow() - sStripTime) > 2000) {
             sBelowY = sAboveY = -1;
           }
           if (sx != sStripX) {
             sBelowY = sAboveY = -1;
           }
-          int32_t belowY = sy + h, belowH = std::min<int32_t>(h, maxY - sy);
-          int32_t aboveY = std::max<int32_t>(0, sy - h / 2), aboveH = sy - aboveY;
-          bool belowStale = belowH > 0 && (sBelowY < 0 || std::abs(sBelowY - belowY) > h / 3);
-          bool aboveStale = aboveH > 0 && (sAboveY < 0 || std::abs(sAboveY - aboveY) > h / 3);
+          // Still: a screen below and half a screen above. Moving: a screen and a half ahead.
+          int32_t aheadBelow = moving && sDir > 0 ? h * 3 / 2 : h;
+          int32_t aheadAbove = moving && sDir < 0 ? h * 3 / 2 : h / 2;
+          int32_t belowY = sy + h, belowH = std::min<int32_t>(aheadBelow, maxY - sy);
+          int32_t aboveY = std::max<int32_t>(0, sy - aheadAbove), aboveH = sy - aboveY;
+          bool belowStale, aboveStale;
+          if (moving) {
+            // Only the way it moves, and only once less than half a screen is left ahead (or
+            // the strip no longer joins the screen's edge)
+            belowStale = sDir > 0 && belowH > 0 &&
+                         (sBelowY < 0 || sBelowY > belowY ||
+                          sBelowEnd - belowY < std::min<int32_t>(belowH, h / 2));
+            aboveStale = sDir < 0 && aboveH > 0 &&
+                         (sAboveY < 0 || sAboveEnd < sy ||
+                          sy - sAboveY < std::min<int32_t>(aboveH, h / 2));
+          } else {
+            belowStale = belowH > 0 && (sBelowY < 0 || std::abs(sBelowY - belowY) > h / 3);
+            aboveStale = aboveH > 0 && (sAboveY < 0 || std::abs(sAboveY - aboveY) > h / 3);
+          }
           if (belowStale || aboveStale) {
             int32_t y = belowStale ? belowY : aboveY, sh = belowStale ? belowH : aboveH;
             PRIntervalTime t0 = PR_IntervalNow();
-            if (active->RenderStrip(sx, y, w, sh, sStripPixels)) {
+            // Still: images decoded now, so the strip isn't missing them when it shows (half-
+            // drawn cards). Moving: no waiting for decodes.
+            if (active->RenderStrip(sx, y, w, sh, sStripPixels, /* aSyncImages */ quiet)) {
               server.SendStrip(sx, y, w, sh, sStripPixels.data());
-              Log("strip %s: %d px at %d, %u ms", belowStale ? "below" : "above", sh, y,
-                  PR_IntervalToMilliseconds(PR_IntervalNow() - t0));
+              Log("strip %s%s: %d px at %d, %u ms", moving ? "ahead " : "", belowStale ? "below" : "above",
+                  sh, y, PR_IntervalToMilliseconds(PR_IntervalNow() - t0));
             }
-            (belowStale ? sBelowY : sAboveY) = y;
+            if (belowStale) {
+              sBelowY = y;
+              sBelowEnd = y + sh;
+            } else {
+              sAboveY = y;
+              sAboveEnd = y + sh;
+            }
             sStripX = sx;
             sStripSerial = haveFrame ? frame.mSerial : 0;
             sStripTime = PR_IntervalNow();

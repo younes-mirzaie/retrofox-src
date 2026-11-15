@@ -17,7 +17,7 @@ index 5ba3ef5..a6e16f6 100644
  // the innermost visible child window under the point (the page's content widget).
  enum RetrofoxPointerAction { eRetrofoxPointerDown, eRetrofoxPointerMove, eRetrofoxPointerUp };
 diff --git a/widget/retrofox/nsWindow.cpp b/widget/retrofox/nsWindow.cpp
-index 909b788..032bfe6 100644
+index 909b788..66b9448 100644
 --- a/widget/retrofox/nsWindow.cpp
 +++ b/widget/retrofox/nsWindow.cpp
 @@ -14,6 +14,7 @@
@@ -28,13 +28,15 @@ index 909b788..032bfe6 100644
  #include "mozilla/layers/LayersTypes.h"
  #include "nsIWidgetListener.h"
  #include "nsScreenManager.h"
-@@ -237,6 +238,39 @@ nsWindow::ScheduleTopLevelPaint()
+@@ -237,6 +238,41 @@ nsWindow::ScheduleTopLevelPaint()
    }));
  }
  
-+// retrofox: paint only the invalidated rectangle (SetRetrofoxFullPaint(true) paints everything
-+// every time, as before, to compare)
-+static bool sFullPaint = false;
++// retrofox: paint the whole window every time (the default). Gecko works out what changed on
++// this widget only while it paints (layer building), so a paint clipped to what was invalidated
++// before it leaves moved content stale (0.3.5's scroll artifacts). SetRetrofoxFullPaint(false)
++// clips to that rectangle anyway, for experiments only.
++static bool sFullPaint = true;
 +
 +void
 +mozilla::widget::SetRetrofoxFullPaint(bool aFull)
@@ -68,7 +70,7 @@ index 909b788..032bfe6 100644
  bool
  nsWindow::PaintIfDirty()
  {
-@@ -244,6 +278,7 @@ nsWindow::PaintIfDirty()
+@@ -244,6 +280,7 @@ nsWindow::PaintIfDirty()
      return false;
    }
    mDirty = false;
@@ -76,23 +78,19 @@ index 909b788..032bfe6 100644
  
    IntSize size(mBounds.width, mBounds.height);
    bool newTarget = false;
-@@ -255,22 +290,35 @@ nsWindow::PaintIfDirty()
+@@ -255,22 +292,35 @@ nsWindow::PaintIfDirty()
      newTarget = true;
    }
  
-+  // Layout first (WillPaintWindow flushes it), since that can invalidate more; then the
-+  // rectangle to draw is known. What gets invalidated while painting waits for the next paint.
++  // Layout first (WillPaintWindow flushes it), since that can invalidate more
 +  WillPaintTree();
 +  LayoutDeviceIntRect all(0, 0, mBounds.width, mBounds.height);
 +  LayoutDeviceIntRect dirty = newTarget || sFullPaint ? all : mPendingDirty.Intersect(all);
-+  mPendingDirty.SetEmpty();
 +  mDirty = false;
 +
    // With an embedded browser the top-level window has no listener of its own: the page is
    // drawn by child windows (the content view's widget). Paint every visible window in the tree
--  // into the one surface, parents first.
-+  // into the one surface, parents first. The surface keeps the last frame, so only the dirty
-+  // rectangle needs drawing.
+   // into the one surface, parents first.
    bool painted = false;
 -  PaintTree(mFrame, LayoutDeviceIntPoint(0, 0), &painted);
 -  mFrame->Flush();
@@ -102,9 +100,10 @@ index 909b788..032bfe6 100644
 +  }
  
 -  LayoutDeviceIntRect all(0, 0, mBounds.width, mBounds.height);
--  mLastPaintDirty = newTarget ? all : mPendingDirty.Intersect(all);
--  mPendingDirty.SetEmpty();
-+  mLastPaintDirty = dirty;
++  // What changed on screen, for the app to copy: everything invalidated before this paint and
++  // while it ran (as up to 0.3.4)
+   mLastPaintDirty = newTarget ? all : mPendingDirty.Intersect(all);
+   mPendingDirty.SetEmpty();
    ++mFrameSerial;
 +  ++sPaintCount;
 +  sPaintMs += PaintClockMs() - paintStart;
@@ -119,7 +118,7 @@ index 909b788..032bfe6 100644
  {
    if (!mVisible) {
      return;
-@@ -278,12 +326,34 @@ nsWindow::PaintTree(DrawTarget* aTarget, const LayoutDeviceIntPoint& aOffset, bo
+@@ -278,12 +328,34 @@ nsWindow::PaintTree(DrawTarget* aTarget, const LayoutDeviceIntPoint& aOffset, bo
    if (mWidgetListener) {
      mWidgetListener->WillPaintWindow(this);
    }
@@ -156,7 +155,7 @@ index 909b788..032bfe6 100644
        if (mWidgetListener->PaintWindow(this, region)) {
          *aPainted = true;
        }
-@@ -299,7 +369,8 @@ nsWindow::PaintTree(DrawTarget* aTarget, const LayoutDeviceIntPoint& aOffset, bo
+@@ -299,7 +371,8 @@ nsWindow::PaintTree(DrawTarget* aTarget, const LayoutDeviceIntPoint& aOffset, bo
    }
    for (uint32_t i = 0; i < children.Length(); ++i) {
      nsWindow* c = children[i];

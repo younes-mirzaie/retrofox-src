@@ -27,11 +27,62 @@ namespace Retrofox
         int[] _fixedRects = new int[0];
         uint _fixedSerial;
         readonly List<Image> _fixedImages = new List<Image>();
+        // Page-colored patches over the moving picture's own copies of the fixed boxes
+        readonly List<Windows.UI.Xaml.Shapes.Rectangle> _holes = new List<Windows.UI.Xaml.Shapes.Rectangle>();
+
+        // The page's background color, sampled from the frame on screen: what shows where the
+        // picture and the strips don't reach (instead of white), and the patches' color
+        uint _pageColor = 0xFFFFFFFF;
+        readonly Windows.UI.Xaml.Media.SolidColorBrush _pageBrush =
+            new Windows.UI.Xaml.Media.SolidColorBrush(Windows.UI.Colors.White);
+
+        // UI thread, after each blit: the most common of a few pixels along the frame's bottom
+        // row and side columns (where a page's background usually shows)
+        void SamplePageColor()
+        {
+            if (_pixels == null || _surfaceW < 8 || _surfaceH < 8)
+                return;
+            var counts = new Dictionary<uint, int>();
+            Action<int, int> add = (x, y) =>
+            {
+                int o = (y * _surfaceW + x) * 4;
+                uint c = 0xFF000000u | ((uint)_pixels[o + 2] << 16) | ((uint)_pixels[o + 1] << 8) | _pixels[o];
+                int n;
+                counts.TryGetValue(c, out n);
+                counts[c] = n + 1;
+            };
+            lock (_pixelLock)
+            {
+                for (int i = 0; i < 16; i++)
+                {
+                    add((_surfaceW - 1) * i / 15, _surfaceH - 1);
+                    int y = (_surfaceH - 1) * (i + 1) / 17;
+                    add(0, y);
+                    add(_surfaceW - 1, y);
+                }
+            }
+            uint best = _pageColor;
+            int bestN = 0;
+            foreach (var kv in counts)
+                if (kv.Value > bestN) { best = kv.Key; bestN = kv.Value; }
+            // A clear winner only (12 of 48); otherwise keep the last color
+            if (bestN >= 12 && best != _pageColor)
+                SetPageColor(best);
+        }
+
+        void SetPageColor(uint argb)
+        {
+            _pageColor = argb;
+            _pageBrush.Color = Windows.UI.Color.FromArgb(0xFF, (byte)(argb >> 16), (byte)(argb >> 8), (byte)argb);
+            if (PageArea.Background != _pageBrush)
+                PageArea.Background = _pageBrush;
+        }
 
         void HookStrips(EngineConnection engine)
         {
             engine.StripReceived += s => RunOnUi(() => ApplyStrip(s));
             engine.FixedReceived += f => RunOnUi(() => ApplyFixed(f));
+            engine.FieldReceived += f => RunOnUi(() => ApplyField(f));
         }
 
         // UI thread
@@ -77,6 +128,7 @@ namespace Retrofox
             ShowStrip(StripImageB, null);
             _fixedRects = new int[0];
             UpdateFixedLayer();
+            SetPageColor(0xFFFFFFFF);   // until the new page's first frame says otherwise
         }
 
         // Called from UpdatePageShift: each strip sits where it belongs in the page, relative to
@@ -114,14 +166,19 @@ namespace Retrofox
                 var img = new Image { Stretch = Windows.UI.Xaml.Media.Stretch.Fill, IsHitTestVisible = false };
                 _fixedImages.Add(img);
                 FixedLayer.Children.Add(img);
+                var hole = new Windows.UI.Xaml.Shapes.Rectangle { Fill = _pageBrush, IsHitTestVisible = false };
+                _holes.Add(hole);
+                HoleLayer.Children.Add(hole);
             }
             for (int i = 0; i < _fixedImages.Count; i++)
             {
                 var img = _fixedImages[i];
+                var hole = _holes[i];
                 img.Tag = null;   // usable copy of a box of the frame on screen (set below)
                 if (!show || i >= n)
                 {
                     img.Visibility = Visibility.Collapsed;
+                    hole.Visibility = Visibility.Collapsed;
                     continue;
                 }
                 int x = Math.Max(0, _fixedRects[i * 4]), y = Math.Max(0, _fixedRects[i * 4 + 1]);
@@ -130,8 +187,13 @@ namespace Retrofox
                 if (w <= 0 || h <= 0 || (long)w * h > (long)_surfaceW * _surfaceH / 2)
                 {
                     img.Visibility = Visibility.Collapsed;
+                    hole.Visibility = Visibility.Collapsed;
                     continue;
                 }
+                hole.Width = w / _scale;
+                hole.Height = h / _scale;
+                Canvas.SetLeft(hole, x / _scale);
+                Canvas.SetTop(hole, y / _scale);
                 var bmp = img.Source as WriteableBitmap;
                 if (bmp == null || bmp.PixelWidth != w || bmp.PixelHeight != h)
                 {
@@ -154,7 +216,9 @@ namespace Retrofox
                 Canvas.SetLeft(img, x / _scale);
                 Canvas.SetTop(img, y / _scale);
                 img.Tag = true;
-                img.Visibility = PageShift.X != 0 || PageShift.Y != 0 ? Visibility.Visible : Visibility.Collapsed;
+                var v = PageShift.X != 0 || PageShift.Y != 0 ? Visibility.Visible : Visibility.Collapsed;
+                img.Visibility = v;
+                hole.Visibility = v;
             }
         }
 
@@ -168,8 +232,13 @@ namespace Retrofox
                 var img = _fixedImages[i];
                 // Not a copy left from an earlier page or a box skipped as too big
                 bool usable = i < n && img.Tag != null && _fixedSerial <= _shownSerial;
-                img.Visibility = moved && usable ? Visibility.Visible : Visibility.Collapsed;
+                var v = moved && usable ? Visibility.Visible : Visibility.Collapsed;
+                img.Visibility = v;
+                // The picture's own copy moves away with it: covered, so the box shows once
+                _holes[i].Visibility = v;
             }
+            HoleShift.X = PageShift.X;
+            HoleShift.Y = PageShift.Y;
         }
     }
 }

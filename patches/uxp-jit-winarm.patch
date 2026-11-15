@@ -1,0 +1,1237 @@
+diff --git a/js/src/jit/arm/Assembler-arm.h b/js/src/jit/arm/Assembler-arm.h
+--- a/js/src/jit/arm/Assembler-arm.h
++++ b/js/src/jit/arm/Assembler-arm.h
+@@ -445,8 +445,9 @@
+     // The "second register".
+     uint32_t rm_ : 4;
+     // Do we get another register for shifting.
+-    bool rrs_ : 1;
+-    ShiftType type_ : 2;
++    uint32_t rrs_ : 1;   // bool
++    uint32_t type_ : 2;  // ShiftType
++    // (uint32_t, not bool/enum: MSVC starts a new storage unit when the bitfield type changes, which made these 8-12 bytes instead of 4)
+     // We'd like this to be a more sensible encoding, but that would need to be
+     // a struct and that would not pack :(
+     uint32_t shiftAmount_ : 5;
+@@ -481,7 +482,7 @@
+     // Throw in an extra bit that will be 1 if we can't encode this properly.
+     // if we can encode it properly, a simple "|" will still suffice to meld it
+     // into the instruction.
+-    bool invalid_ : 1;
++    uint32_t invalid_ : 1;   // bool (MSVC bitfield packing)
+ 
+   public:
+     // Default constructor makes an invalid immediate.
+@@ -601,7 +602,7 @@
+ 
+ class RRS
+ {
+-    bool mustZero_ : 1;
++    uint32_t mustZero_ : 1;   // bool (MSVC bitfield packing)
+     // The register that holds the shift amount.
+     uint32_t rs_ : 4;
+ 
+@@ -629,7 +630,7 @@
+     friend class InstALU;
+ 
+     uint32_t oper_ : 31;
+-    bool invalid_ : 1;
++    uint32_t invalid_ : 1;   // bool (MSVC bitfield packing)
+ 
+   protected:
+     explicit Operand2(datastore::Imm8mData base)
+@@ -2255,10 +2256,15 @@
+   public:
+     explicit InstructionIterator(Instruction* i_);
+ 
++#if defined(XP_WIN) && !defined(JS_SIMULATOR_ARM)
++    // retrofox: walks finished (Thumb-2, 8-byte slot) code
++    Instruction* next();
++#else
+     Instruction* next() {
+         i = i->next();
+         return cur();
+     }
++#endif
+     Instruction* cur() const {
+         return i;
+     }
+diff --git a/js/src/jit/arm/Assembler-arm.cpp b/js/src/jit/arm/Assembler-arm.cpp
+--- a/js/src/jit/arm/Assembler-arm.cpp
++++ b/js/src/jit/arm/Assembler-arm.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "mozilla/DebugOnly.h"
+ #include "mozilla/MathAlgorithms.h"
++#include "mozilla/TypeTraits.h"
+ 
+ #include "jscompartment.h"
+ #ifdef JS_DISASM_ARM
+@@ -21,10 +22,268 @@
+ #include "jit/JitCompartment.h"
+ #include "jit/MacroAssembler.h"
+ 
++#if defined(XP_WIN) && !defined(JS_SIMULATOR_ARM)
++// retrofox: Windows on ARM runs Thumb-2 only. Every A32 instruction is written into an 8-byte
++// slot (the word, then an A32 NOP) and the finished code is translated to T32 in place by
++// executableCopy (notes/jit-thumb2-plan.md, "8-byte slots"). Offsets never move.
++# define RFX_T32_SLOTS 1
++# include <stdio.h>
++# include "jit/arm/thumb2/A32ToT32.h"
++#endif
++
+ using namespace js;
+ using namespace js::jit;
+ 
+ using mozilla::CountLeadingZeroes32;
++
++#ifdef RFX_T32_SLOTS
++static inline unsigned RfxHw0(const uint8_t* p) { return unsigned(p[0] | (p[1] << 8)); }
++
++// Translates finished A32 code (slots, pools, alignment NOPs) to T32 in place.
++//  - A pool: an optional guard branch (B over the pool, 4 bytes), then a header word whose top
++//    16 bits are all ones (PoolHeader: size in words including the header), then data.
++//  - A slot: a word followed by the A32 NOP pad: 8 bytes of T32.
++//  - A lone A32 NOP (alignment fill): NOP.W.
++static void
++RfxTranslateToThumb2(uint8_t* code, size_t size)
++{
++    using rfx::thumb2::A32IsBranch;
++    using rfx::thumb2::A32IsConditional;
++    using rfx::thumb2::TranslateA32Slot;
++    using rfx::thumb2::kA32Nop;
++    typedef rfx::thumb2::Assembler T32;
++    uint32_t* words = reinterpret_cast<uint32_t*>(code);
++    size_t n = size / 4, i = 0;
++    // RFX_JIT_DUMP=<file>: append each code object (address, A32 words) for crash analysis
++    static FILE* dump = nullptr;
++    static bool dumpChecked = false;
++    if (!dumpChecked) {
++        dumpChecked = true;
++        if (const char* path = getenv("RFX_JIT_DUMP")) {
++            dump = fopen(path, "a");
++        } else if (FILE* marker = fopen("C:\\Data\\Users\\Public\\Documents\\retrofox\\jit\\jitdump.on", "r")) {
++            fclose(marker);   // the phone test folder: dump next to it
++            dump = fopen("C:\\Data\\Users\\Public\\Documents\\retrofox\\jit\\jitdump.txt", "w");
++        }
++    }
++    if (dump) {
++        fprintf(dump, "code %p size %u\n", (void*)code, unsigned(size));
++        for (size_t k = 0; k < n; k++)
++            fprintf(dump, "%04x %08x\n", unsigned(k * 4), words[k]);
++        fflush(dump);
++    }
++    while (i < n) {
++        uint32_t w = words[i];
++        int32_t at = int32_t(i * 4);
++        if ((w >> 16) == 0xFFFF) {                       // pool header: skip the pool
++            uint32_t poolWords = w & 0x7FFF;
++            i += poolWords ? poolWords : 1;
++            continue;
++        }
++        if (i + 1 < n && (words[i + 1] >> 16) == 0xFFFF && A32IsBranch(w) && !A32IsConditional(w)) {
++            // Guard branch over the pool that follows (4 bytes, no pad)
++            int32_t target = at + 8 + ((int32_t(w << 8) >> 8) * 4);
++            uint32_t enc = T32::EncodeB(target - (at + 4));
++            T32::Write32(code + at, enc);
++            i += 1;
++            continue;
++        }
++        if (i + 1 < n && words[i + 1] == kA32Nop) {     // a slot
++            T32 t32;
++            if (!TranslateA32Slot(w, at, t32) || t32.size() != 8) {
++                fprintf(stderr, "retrofox JIT: can't translate A32 0x%08X at +0x%X\n", w, unsigned(at));
++                fflush(stderr);
++                MOZ_CRASH("retrofox: untranslatable A32 instruction");
++            }
++            memcpy(code + at, t32.code.data(), 8);
++            i += 2;
++            continue;
++        }
++        if (w == kA32Nop) {                              // lone alignment NOP
++            T32::Write32(code + at, 0xF3AF8000u);  // NOP.W
++            i += 1;
++            continue;
++        }
++        fprintf(stderr, "retrofox JIT: unexpected word 0x%08X at +0x%X (not a slot or pool)\n", w, unsigned(at));
++        fflush(stderr);
++        MOZ_CRASH("retrofox: unexpected word in JIT code");
++    }
++    if (dump) {
++        fprintf(dump, "t32 %p\n", (void*)code);
++        for (size_t k = 0; k < n; k++)
++            fprintf(dump, "%04x %04x %04x\n", unsigned(k * 4), RfxHw0(code + k * 4), RfxHw0(code + k * 4 + 2));
++        fflush(dump);
++    }
++}
++
++static const uint32_t kRfxSlotPad = 0xE320F000;          // A32 NOP after each instruction
++
++// ---- Reading and patching finished (T32) code ----
++static inline uint16_t RfxHw(const uint8_t* p) { return uint16_t(p[0] | (p[1] << 8)); }
++
++// The slot's instruction: after the IT+NOP16 unit of a conditional one
++static inline uint8_t*
++RfxSlotMain(uint8_t* slot)
++{
++    uint16_t hw1 = RfxHw(slot);
++    return ((hw1 & 0xFF00) == 0xBF00 && (hw1 & 0xF)) ? slot + 4 : slot;
++}
++
++static inline bool
++RfxIsMovWT(const uint8_t* p, bool top)
++{
++    return (RfxHw(p) & 0xFBF0) == (top ? 0xF2C0 : 0xF240);
++}
++
++static inline uint32_t
++RfxMovImm(const uint8_t* p)
++{
++    uint16_t hw1 = RfxHw(p), hw2 = RfxHw(p + 2);
++    return ((hw1 & 0xF) << 12) | (((hw1 >> 10) & 1) << 11) | (((hw2 >> 12) & 7) << 8) | (hw2 & 0xFF);
++}
++
++static inline uint32_t RfxMovReg(const uint8_t* p) { return (RfxHw(p + 2) >> 8) & 0xF; }
++
++static inline bool
++RfxIsLdrLiteral(const uint8_t* p)
++{
++    return (RfxHw(p) & 0xFF7F) == 0xF85F;
++}
++
++static inline uint32_t*
++RfxLdrLiteralTarget(uint8_t* p)
++{
++    uint16_t hw1 = RfxHw(p), hw2 = RfxHw(p + 2);
++    uintptr_t base = (uintptr_t(p) + 4) & ~uintptr_t(3);
++    uint32_t imm = hw2 & 0xFFF;
++    return reinterpret_cast<uint32_t*>((hw1 & 0x80) ? base + imm : base - imm);
++}
++
++static inline void
++RfxWriteMovWT(uint8_t* p, bool top, uint32_t rd, uint32_t imm16)
++{
++    uint32_t enc = rfx::thumb2::Assembler::EncodeMovWT(top, rfx::thumb2::Reg(rd), imm16);
++    rfx::thumb2::Assembler::Write32(p, enc);
++}
++
++static const uint32_t kRfxNopW = 0xF3AF8000;   // NOP.W (hw1 << 16 | hw2)
++
++// A 32-bit T32 instruction as hw1 << 16 | hw2 (the encoders' convention)
++static inline uint32_t RfxRead32(const uint8_t* p) { return (uint32_t(RfxHw(p)) << 16) | RfxHw(p + 2); }
++static inline uint32_t RfxWord(const uint8_t* p) { uint32_t w; memcpy(&w, p, 4); return w; }
++static inline bool RfxIsPoolHeader(const uint8_t* p) { return (RfxWord(p) >> 16) == 0xFFFF; }
++static inline uint32_t RfxPoolWords(const uint8_t* p) { uint32_t n = RfxWord(p) & 0x7FFF; return n ? n : 1; }
++static inline bool RfxIsBW(uint32_t insn) { return (insn & 0xF800D000) == 0xF0009000; }   // B.W (T4)
++static inline bool RfxIsBL(uint32_t insn) { return (insn & 0xF800D000) == 0xF000D000; }   // BL
++
++// Skip artificial pool guards (a 4-byte B.W followed by a pool header) and pools, as
++// Instruction::skipPool does for A32. A natural guard is a real branch and is kept.
++static uint8_t*
++RfxSkipPool(uint8_t* p)
++{
++    for (;;) {
++        if (RfxIsPoolHeader(p)) {
++            p += RfxPoolWords(p) * 4;
++            continue;
++        }
++        if (RfxIsBW(RfxRead32(p)) && RfxIsPoolHeader(p + 4)) {
++            if (RfxWord(p + 4) & 0x8000)
++                return p;
++            p += 4 + RfxPoolWords(p + 4) * 4;
++            continue;
++        }
++        return p;
++    }
++}
++
++// The slot after this one (Instruction::next for finished code)
++static uint8_t*
++RfxNextSlot(uint8_t* p)
++{
++    if (RfxIsBW(RfxRead32(p)) && RfxIsPoolHeader(p + 4))
++        return RfxSkipPool(p + 4 + RfxPoolWords(p + 4) * 4);
++    return RfxSkipPool(p + 8);
++}
++
++// The branch (B.W/BL) in a slot: after IT+NOP16 when conditional, after NOP.W for a BL
++static uint8_t*
++RfxSlotBranch(uint8_t* slot)
++{
++    uint8_t* m = RfxSlotMain(slot);
++    uint32_t i0 = RfxRead32(m);
++    if (RfxIsBW(i0) || RfxIsBL(i0))
++        return m;
++    if (m == slot && RfxRead32(slot) == kRfxNopW) {
++        uint32_t i1 = RfxRead32(slot + 4);
++        if (RfxIsBW(i1) || RfxIsBL(i1))
++            return slot + 4;
++    }
++    return nullptr;
++}
++
++// The slot's condition (Assembler::Condition encoding: cond << 28)
++static inline uint32_t
++RfxSlotCond(uint8_t* slot)
++{
++    return RfxSlotMain(slot) != slot ? ((RfxHw(slot) >> 4) & 0xF) << 28 : 0xE0000000u;
++}
++
++// Overwrite one slot with the T32 translation of an A32 instruction. Translation is
++// position-independent (branch and literal offsets are relative to the slot).
++static void
++RfxWriteSlot(uint8_t* slot, uint32_t a32)
++{
++    rfx::thumb2::Assembler t;
++    if (!rfx::thumb2::TranslateA32Slot(a32, 0, t) || t.size() != 8) {
++        fprintf(stderr, "retrofox JIT: can't patch with A32 0x%08X\n", a32);
++        fflush(stderr);
++        MOZ_CRASH("retrofox: untranslatable patch");
++    }
++    memcpy(slot, t.code.data(), 8);
++}
++
++static bool
++RfxSlotEquals(uint8_t* slot, uint32_t a32)
++{
++    rfx::thumb2::Assembler t;
++    if (!rfx::thumb2::TranslateA32Slot(a32, 0, t) || t.size() != 8)
++        return false;
++    return memcmp(slot, t.code.data(), 8) == 0;
++}
++
++// Rewrite the 32-bit value a MOVW/MOVT pair or a literal load at |slot| produces
++static void
++RfxPatchPtr32(uint8_t* slot, uint32_t v)
++{
++    slot = RfxSkipPool(slot);
++    uint8_t* m0 = RfxSlotMain(slot);
++    if (RfxIsMovWT(m0, false)) {
++        uint8_t* next = RfxNextSlot(slot);
++        uint8_t* m1 = RfxSlotMain(next);
++        MOZ_RELEASE_ASSERT(RfxIsMovWT(m1, true));
++        uint32_t rd = RfxMovReg(m0);
++        RfxWriteMovWT(m0, false, rd, v & 0xFFFF);
++        RfxWriteMovWT(m1, true, rd, v >> 16);
++        AutoFlushICache::flush(uintptr_t(m0), 4);
++        AutoFlushICache::flush(uintptr_t(m1), 4);
++        return;
++    }
++    if (RfxIsLdrLiteral(m0)) {
++        *RfxLdrLiteralTarget(m0) = v;   // data, not an instruction: no flush
++        return;
++    }
++    MOZ_CRASH("retrofox: patching a 32-bit value in an unknown T32 sequence");
++}
++
++// Target of the branch in a slot
++static uint8_t*
++RfxBranchTarget(uint8_t* slot)
++{
++    uint8_t* b = RfxSlotBranch(slot);
++    MOZ_RELEASE_ASSERT(b);
++    return b + 4 + rfx::thumb2::Assembler::DecodeBranchOffset(RfxRead32(b));
++}
++#endif
+ 
+ void dbg_break() {}
+ 
+@@ -625,6 +884,45 @@
+     // We need to determine if this jump can fit into the standard 24+2 bit
+     // address or if we need a larger branch (or just need to use our pool
+     // entry).
++#ifdef RFX_T32_SLOTS
++    {
++        uint8_t* slot = jump_.raw();
++        uint8_t* br = RfxSlotBranch(slot);
++        uint32_t cond = RfxSlotCond(slot);
++        int off = label.raw() - slot;
++        // B.W reaches +-16 MB from its own address + 4 (which is up to 8 bytes into the slot)
++        if (br && off > -(1 << 24) + 16 && off < (1 << 24) - 16) {
++            MaybeAutoWritableJitCode awjc(slot, 8, reprotect);
++            Assembler::Condition c = Assembler::Condition(cond);
++            uint32_t a32 = RfxIsBL(RfxRead32(br)) ? InstBLImm(BOffImm(off), c).encode()
++                                                  : InstBImm(BOffImm(off), c).encode();
++            RfxWriteSlot(slot, a32);
++            AutoFlushICache::flush(uintptr_t(slot), 8);
++        } else {
++            // Far: LDR pc, [pc, #off] from the jump table entry (data after the code)
++            uint8_t** entry = reinterpret_cast<uint8_t**>(jump_.jumpTableEntry());
++            MOZ_RELEASE_ASSERT(uintptr_t(entry) > uintptr_t(slot));
++            MaybeAutoWritableJitCode awjc(slot, uintptr_t(entry) - uintptr_t(slot) + sizeof(void*),
++                                          reprotect);
++            *entry = label.raw() + 1;   // loaded into pc: Thumb
++            rfx::thumb2::Assembler t;
++            if (cond != 0xE0000000u) {
++                t.it(rfx::thumb2::Cond(cond >> 28), "T");
++                t.nop16();
++            }
++            uint8_t* at = slot + t.size();
++            int32_t loff = int32_t(uintptr_t(entry) - ((uintptr_t(at) + 4) & ~uintptr_t(3)));
++            MOZ_RELEASE_ASSERT(loff >= 0 && loff < 4096);
++            t.ldr_literal(rfx::thumb2::pc, loff);
++            while (t.size() < 8)
++                t.nop();
++            MOZ_RELEASE_ASSERT(t.size() == 8);
++            memcpy(slot, t.code.data(), 8);
++            AutoFlushICache::flush(uintptr_t(slot), 8);
++        }
++        return;
++    }
++#endif
+     Instruction* jump = (Instruction*)jump_.raw();
+     // jumpWithPatch() returns the offset of the jump and never a pool or nop.
+     Assembler::Condition c = jump->extractCond();
+@@ -674,6 +972,9 @@
+ {
+     MOZ_ASSERT(isFinished);
+     m_buffer.executableCopy(buffer);
++#ifdef RFX_T32_SLOTS
++    RfxTranslateToThumb2(buffer, m_buffer.size());
++#endif
+     AutoFlushICache::setRange(uintptr_t(buffer), m_buffer.size());
+ }
+ 
+@@ -717,6 +1018,23 @@
+ const uint32_t*
+ Assembler::GetCF32Target(Iter* iter)
+ {
++#ifdef RFX_T32_SLOTS
++    // Finished T32 code: a branch, a MOVW/MOVT pair (toggled calls), or a literal load
++    if (mozilla::IsSame<Iter, InstructionIterator>::value) {
++        uint8_t* slot = reinterpret_cast<uint8_t*>(iter->cur());
++        if (RfxSlotBranch(slot))
++            return reinterpret_cast<const uint32_t*>(RfxBranchTarget(slot));
++        uint8_t* m0 = RfxSlotMain(slot);
++        if (RfxIsMovWT(m0, false)) {
++            uint8_t* m1 = RfxSlotMain(RfxNextSlot(slot));
++            MOZ_RELEASE_ASSERT(RfxIsMovWT(m1, true));
++            return (const uint32_t*)(RfxMovImm(m0) | (RfxMovImm(m1) << 16));
++        }
++        if (RfxIsLdrLiteral(m0))
++            return *(uint32_t**)RfxLdrLiteralTarget(m0);
++        MOZ_CRASH("retrofox: unsupported T32 branch relocation");
++    }
++#endif
+     Instruction* inst1 = iter->cur();
+ 
+     if (inst1->is<InstBranchImm>()) {
+@@ -796,6 +1114,30 @@
+ const uint32_t*
+ Assembler::GetPtr32Target(Iter* start, Register* dest, RelocStyle* style)
+ {
++#ifdef RFX_T32_SLOTS
++    // Finished code is T32: MOVW in this slot, MOVT in the next, or a literal load.
++    // (An AssemblerBufferInstIterator walks A32 in the buffer and takes the path below.)
++    if (mozilla::IsSame<Iter, InstructionIterator>::value) {
++        uint8_t* slot = reinterpret_cast<uint8_t*>(start->cur());
++        uint8_t* m0 = RfxSlotMain(slot);
++        if (RfxIsMovWT(m0, false)) {
++            uint8_t* m1 = RfxSlotMain(RfxNextSlot(slot));
++            MOZ_RELEASE_ASSERT(RfxIsMovWT(m1, true));
++            if (style)
++                *style = L_MOVWT;
++            if (dest)
++                *dest = Register::FromCode(RfxMovReg(m0));
++            return (const uint32_t*)(RfxMovImm(m0) | (RfxMovImm(m1) << 16));
++        }
++        if (RfxIsLdrLiteral(m0)) {
++            if (style)
++                *style = L_LDR;
++            if (dest)
++                *dest = Register::FromCode((RfxHw(m0 + 2) >> 12) & 0xF);
++            return *(uint32_t**)RfxLdrLiteralTarget(m0);
++        }
++    }
++#endif
+     Instruction* load1 = start->cur();
+     Instruction* load2 = start->next();
+ 
+@@ -874,6 +1216,12 @@
+                                              "ion-masm-ptr");
+ 
+     if (ptr != prior) {
++#ifdef RFX_T32_SLOTS
++        if (mozilla::IsSame<Iter, InstructionIterator>::value) {   // finished T32 code
++            RfxPatchPtr32(reinterpret_cast<uint8_t*>(ins), uint32_t(ptr));
++            return;
++        }
++#endif
+         MacroAssemblerARM::ma_mov_patch(Imm32(int32_t(ptr)), dest, Assembler::Always, rs, ins);
+ 
+         // L_LDR won't cause any instructions to be updated.
+@@ -1668,7 +2016,12 @@
+ BufferOffset
+ Assembler::writeInst(uint32_t x)
+ {
++#ifdef RFX_T32_SLOTS
++    uint32_t slot[2] = { x, kRfxSlotPad };
++    BufferOffset offs = m_buffer.allocEntry(2, 0, (uint8_t*)slot, nullptr);
++#else
+     BufferOffset offs = m_buffer.putInt(x);
++#endif
+ #ifdef JS_DISASM_ARM
+     spew(m_buffer.getInstOrNull(offs));
+ #endif
+@@ -1678,7 +2031,13 @@
+ BufferOffset
+ Assembler::writeBranchInst(uint32_t x, Label* documentation)
+ {
++#ifdef RFX_T32_SLOTS
++    uint32_t slot[2] = { x, kRfxSlotPad };
++    BufferOffset offs = m_buffer.allocEntry(2, 0, (uint8_t*)slot, nullptr, nullptr,
++                                            /* markAsBranch = */ true);
++#else
+     BufferOffset offs = m_buffer.putInt(x, /* markAsBranch = */ true);
++#endif
+ #ifdef JS_DISASM_ARM
+     spewBranch(m_buffer.getInstOrNull(offs), documentation);
+ #endif
+@@ -1691,7 +2050,12 @@
+ BufferOffset
+ Assembler::allocBranchInst()
+ {
++#ifdef RFX_T32_SLOTS
++    uint32_t slot[2] = { Always | InstNOP::NopInst, kRfxSlotPad };
++    return m_buffer.allocEntry(2, 0, (uint8_t*)slot, nullptr, nullptr, /* markAsBranch = */ true);
++#else
+     return m_buffer.putInt(Always | InstNOP::NopInst, /* markAsBranch = */ true);
++#endif
+ }
+ 
+ void
+@@ -1732,7 +2096,65 @@
+ Assembler::as_alu(Register dest, Register src1, Operand2 op2,
+                   ALUOp op, SBit s, Condition c)
+ {
++#ifdef RFX_T32_SLOTS
++    // Thumb-2 only lets ADD/SUB (register shift LSL #0-3) and a plain MOV use SP. Anything else
++    // that reads or writes SP goes through ip (the backend's own scratch register, never
++    // allocated): mov ip, sp; <op> on ip; mov sp, ip.
++    uint32_t word = EncodeAlu(dest, src1, op2, op, s, c);
++    const bool reg = op2.isO2Reg();
++    const uint32_t rm = reg ? (word & 0xF) : 0xFF;
++    const bool regShift = reg && (word & 0x10);
++    const uint32_t rs = regShift ? ((word >> 8) & 0xF) : 0xFF;
++    const bool addSub = op == OpAdd || op == OpSub;
++    const uint32_t shiftBits = (word >> 4) & 0xFF;
++    const bool lslSmall = reg && !regShift && ((shiftBits >> 1) & 3) == 0 && (shiftBits >> 3) <= 3;
++    const bool plainMov = op == OpMov && reg && !regShift && shiftBits == 0 && s == LeaveCC;
++    const bool spOperand = dest == sp || src1 == sp;
++    bool needsIp = false;
++    if (spOperand && !(op == OpMov && plainMov) && !(addSub && (!reg || lslSmall)))
++        needsIp = true;
++    if (reg && rm == 13 && !plainMov)
++        needsIp = true;
++    if (regShift && rs == 13)
++        needsIp = true;
++    if (needsIp) {
++        MOZ_RELEASE_ASSERT(dest != ip && src1 != ip && rm != 12 && rs != 12);
++        writeInst(EncodeAlu(ip, InvalidReg, O2Reg(sp), OpMov, LeaveCC, c));   // mov ip, sp
++        uint32_t w = word;
++        if (src1 == sp)
++            w = (w & ~0x000F0000u) | (12u << 16);
++        if (reg && rm == 13)
++            w = (w & ~0xFu) | 12u;
++        if (regShift && rs == 13)
++            w = (w & ~0xF00u) | (12u << 8);
++        if (dest == sp)
++            w = (w & ~0x0000F000u) | (12u << 12);
++        BufferOffset r = writeInst(w);
++        if (dest == sp)
++            writeInst(EncodeAlu(sp, InvalidReg, O2Reg(ip), OpMov, LeaveCC, c));  // mov sp, ip
++        return r;
++    }
++    if (!reg) {
++        // An A32 rotated immediate T32 can't encode (e.g. 0x80000002 = 0xA0 ror 6; T32
++        // rotations start at 8): movw/movt ip, then the register form.
++        rfx::thumb2::Assembler probe;
++        if (!rfx::thumb2::TranslateA32Slot(word, 0, probe)) {
++            MOZ_RELEASE_ASSERT(src1 != ip);
++            uint32_t rot = (word >> 8) & 0xF, imm8 = word & 0xFF;
++            uint32_t v = rot ? (imm8 >> (2 * rot)) | (imm8 << (32 - 2 * rot)) : imm8;
++            uint32_t cc = uint32_t(c);
++            writeInst(cc | 0x03000000u | ((v >> 12) & 0xF) << 16 | 12u << 12 | (v & 0xFFF));    // movw ip
++            if (v >> 16) {
++                uint32_t hi = v >> 16;
++                writeInst(cc | 0x03400000u | ((hi >> 12) & 0xF) << 16 | 12u << 12 | (hi & 0xFFF)); // movt ip
++            }
++            return writeInst(EncodeAlu(dest, src1, O2Reg(ip), op, s, c));
++        }
++    }
++    return writeInst(word);
++#else
+     return writeInst(EncodeAlu(dest, src1, op2, op, s, c));
++#endif
+ }
+ 
+ BufferOffset
+@@ -2027,7 +2449,9 @@
+   private:
+     uint32_t   index_    : 16;
+     uint32_t   cond_     : 4;
+-    LoadType   loadType_ : 2;
++    // uint32_t, not LoadType: MSVC (and clang-cl) enum bitfields are signed, so PoolVDTR (3)
++    // read back as -1 and PoolBranch (2) as -2, and float pool loads were never patched
++    uint32_t   loadType_ : 2;
+     uint32_t   destReg_  : 5;
+     uint32_t   destType_ : 1;
+     uint32_t   ONES     : 4;
+@@ -2083,7 +2507,7 @@
+         // want to lie about it so everyone knows it *used* to be a branch.
+         if (ONES != ExpectedOnes)
+             return PoolHintData::PoolBranch;
+-        return loadType_;
++        return LoadType(loadType_);
+     }
+ 
+     bool isValidPoolHint() const {
+@@ -2155,7 +2579,14 @@
+                       uint8_t* inst, uint8_t* data, ARMBuffer::PoolEntry* pe,
+                       bool markAsBranch, bool loadToPC)
+ {
++#ifdef RFX_T32_SLOTS
++    // Pool loads are single instructions: they get their slot like every other one
++    MOZ_RELEASE_ASSERT(numInst == 1);
++    uint32_t slot[2] = { *reinterpret_cast<uint32_t*>(inst), kRfxSlotPad };
++    BufferOffset offs = m_buffer.allocEntry(2, numPoolEntries, (uint8_t*)slot, data, pe, markAsBranch);
++#else
+     BufferOffset offs = m_buffer.allocEntry(numInst, numPoolEntries, inst, data, pe, markAsBranch);
++#endif
+     propagateOOM(offs.assigned());
+ #ifdef JS_DISASM_ARM
+     spewData(offs, numInst, loadToPC);
+@@ -3076,7 +3507,7 @@
+         // The size should take into account the pool header.
+         // The size is in units of Instruction (4 bytes), not byte.
+         uint32_t size : 15;
+-        bool isNatural : 1;
++        uint32_t isNatural : 1;   // bool (uint32_t so MSVC packs the header into 4 bytes)
+         uint32_t ONES : 16;
+ 
+         Header(int size_, bool isNatural_)
+@@ -3142,12 +3573,24 @@
+ uint32_t
+ Assembler::PatchWrite_NearCallSize()
+ {
++#ifdef RFX_T32_SLOTS
++    return 8;   // one slot: NOP.W + BL, returning to the next slot
++#else
+     return sizeof(uint32_t);
++#endif
+ }
+ 
+ void
+ Assembler::PatchWrite_NearCall(CodeLocationLabel start, CodeLocationLabel toCall)
+ {
++#ifdef RFX_T32_SLOTS
++    {
++        uint8_t* slot = start.raw();
++        RfxWriteSlot(slot, InstBLImm(BOffImm(toCall.raw() - slot), Always).encode());
++        AutoFlushICache::flush(uintptr_t(slot), 8);
++        return;
++    }
++#endif
+     Instruction* inst = (Instruction*) start.raw();
+     // Overwrite whatever instruction used to be here with a call. Since the
+     // destination is in the same function, it will be within range of the
+@@ -3162,6 +3605,11 @@
+ Assembler::PatchDataWithValueCheck(CodeLocationLabel label, PatchedImmPtr newValue,
+                                    PatchedImmPtr expectedValue)
+ {
++#ifdef RFX_T32_SLOTS
++    // Finished T32 code: rewrite the MOVW/MOVT pair, or the literal the load reads
++    RfxPatchPtr32(label.raw(), uint32_t(newValue.value));
++    return;
++#endif
+     Instruction* ptr = reinterpret_cast<Instruction*>(label.raw());
+     InstructionIterator iter(ptr);
+     Register dest;
+@@ -3195,7 +3643,11 @@
+ void
+ Assembler::PatchWrite_Imm32(CodeLocationLabel label, Imm32 imm) {
+     // Raw is going to be the return address.
++#ifdef RFX_T32_SLOTS
++    uint32_t* raw = (uint32_t*)(uintptr_t(label.raw()) & ~uintptr_t(1));   // no Thumb bit
++#else
+     uint32_t* raw = (uint32_t*)label.raw();
++#endif
+     // Overwrite the 4 bytes before the return address, which will end up being
+     // the call instruction.
+     *(raw - 1) = imm.value;
+@@ -3204,6 +3656,14 @@
+ uint8_t*
+ Assembler::NextInstruction(uint8_t* inst_, uint32_t* count)
+ {
++#ifdef RFX_T32_SLOTS
++    {
++        uint8_t* next = RfxNextSlot(inst_);
++        if (count != nullptr)
++            *count += 8;   // one instruction slot (pools skipped, as count did for A32)
++        return next;
++    }
++#endif
+     Instruction* inst = reinterpret_cast<Instruction*>(inst_);
+     if (count != nullptr)
+         *count += sizeof(Instruction);
+@@ -3316,6 +3776,21 @@
+ void
+ Assembler::ToggleToJmp(CodeLocationLabel inst_)
+ {
++#ifdef RFX_T32_SLOTS
++    // T32 slot of a toggled jump: [B.W target][NOP.W] when on, [B.W +8][B.W target] when
++    // off (the second word keeps the branch, encoded for the slot start, and never runs).
++    {
++        uint8_t* slot = inst_.raw();
++        if (RfxRead32(slot + 4) == kRfxNopW)
++            return;   // already a jump
++        uint32_t saved = RfxRead32(slot + 4);
++        MOZ_RELEASE_ASSERT(RfxIsBW(saved));
++        rfx::thumb2::Assembler::Write32(slot, saved);
++        rfx::thumb2::Assembler::Write32(slot + 4, kRfxNopW);
++        AutoFlushICache::flush(uintptr_t(slot), 8);
++        return;
++    }
++#endif
+     uint32_t* ptr = (uint32_t*)inst_.raw();
+ 
+     DebugOnly<Instruction*> inst = (Instruction*)inst_.raw();
+@@ -3330,6 +3805,20 @@
+ void
+ Assembler::ToggleToCmp(CodeLocationLabel inst_)
+ {
++#ifdef RFX_T32_SLOTS
++    {
++        uint8_t* slot = inst_.raw();
++        if (RfxRead32(slot + 4) != kRfxNopW)
++            return;   // already off
++        uint32_t jump = RfxRead32(slot);
++        MOZ_RELEASE_ASSERT(RfxIsBW(jump));
++        // Stash the branch first, then make the slot skip over it (B.W to slot + 8)
++        rfx::thumb2::Assembler::Write32(slot + 4, jump);
++        rfx::thumb2::Assembler::Write32(slot, rfx::thumb2::Assembler::EncodeB(8 - 4));
++        AutoFlushICache::flush(uintptr_t(slot), 8);
++        return;
++    }
++#endif
+     uint32_t* ptr = (uint32_t*)inst_.raw();
+ 
+     DebugOnly<Instruction*> inst = (Instruction*)inst_.raw();
+@@ -3353,6 +3842,26 @@
+ void
+ Assembler::ToggleCall(CodeLocationLabel inst_, bool enabled)
+ {
++#ifdef RFX_T32_SLOTS
++    {
++        // MOVW/MOVT scratch (or a literal load), then the call slot: BLX scratch or a NOP
++        uint8_t* p = RfxSkipPool(inst_.raw());
++        uint8_t* m = RfxSlotMain(p);
++        MOZ_RELEASE_ASSERT(RfxIsMovWT(m, false) || RfxIsLdrLiteral(m));
++        if (RfxIsMovWT(m, false))
++            p = RfxNextSlot(p);
++        p = RfxNextSlot(p);
++        uint32_t blx = InstBLXReg(ScratchRegister, Always).encode();
++        uint32_t nop = InstNOP().encode();
++        bool isCall = RfxSlotEquals(p, blx);
++        MOZ_RELEASE_ASSERT(isCall || RfxSlotEquals(p, nop));
++        if (enabled == isCall)
++            return;
++        RfxWriteSlot(p, enabled ? blx : nop);
++        AutoFlushICache::flush(uintptr_t(p), 8);
++        return;
++    }
++#endif
+     Instruction* inst = (Instruction*)inst_.raw();
+     // Skip a pool with an artificial guard.
+     inst = inst->skipPool();
+@@ -3384,6 +3893,15 @@
+ size_t
+ Assembler::ToggledCallSize(uint8_t* code)
+ {
++#ifdef RFX_T32_SLOTS
++    {
++        uint8_t* p = RfxSkipPool(code);
++        if (RfxIsMovWT(RfxSlotMain(p), false))
++            p = RfxNextSlot(p);
++        p = RfxNextSlot(p);
++        return uintptr_t(p) + 8 - uintptr_t(code);   // the call returns to the next slot
++    }
++#endif
+     Instruction* inst = (Instruction*)code;
+     // Skip a pool with an artificial guard.
+     inst = inst->skipPool();
+@@ -3404,19 +3922,36 @@
+ uint8_t*
+ Assembler::BailoutTableStart(uint8_t* code)
+ {
++#ifdef RFX_T32_SLOTS
++    return RfxSkipPool(code);
++#else
+     Instruction* inst = (Instruction*)code;
+     // Skip a pool with an artificial guard or NOP fill.
+     inst = inst->skipPool();
+     MOZ_ASSERT(inst->is<InstBLImm>());
+     return (uint8_t*) inst;
++#endif
+ }
+ 
+ InstructionIterator::InstructionIterator(Instruction* i_)
+   : i(i_)
+ {
++#ifdef RFX_T32_SLOTS
++    i = reinterpret_cast<Instruction*>(RfxSkipPool(reinterpret_cast<uint8_t*>(i)));
++#else
+     // Work around pools with an artificial pool guard and around nop-fill.
+     i = i->skipPool();
+-}
++#endif
++}
++
++#ifdef RFX_T32_SLOTS
++Instruction*
++InstructionIterator::next()
++{
++    i = reinterpret_cast<Instruction*>(RfxNextSlot(reinterpret_cast<uint8_t*>(i)));
++    return cur();
++}
++#endif
+ 
+ uint32_t Assembler::NopFill = 0;
+ 
+diff --git a/js/src/jit/arm/MacroAssembler-arm.cpp b/js/src/jit/arm/MacroAssembler-arm.cpp
+--- a/js/src/jit/arm/MacroAssembler-arm.cpp
++++ b/js/src/jit/arm/MacroAssembler-arm.cpp
+@@ -5286,6 +5286,17 @@
+     // Note: In practice this should not be necessary, as this fake return
+     // address is never used for resuming any execution. Thus theoriticaly we
+     // could just do a Push(pc), and ignore the nop as well as the pool.
++#if defined(XP_WIN) && !defined(JS_SIMULATOR_ARM)
++    // retrofox: T32 can't store pc. mov reads this slot + 8; the three slots end at +24,
++    // and +1 marks the return address as Thumb (as lr would be).
++    enterNoPool(3);
++    ma_mov(pc, scratch);
++    as_add(scratch, scratch, Imm8(2 * 8 + 1));
++    Push(scratch);
++    uint32_t pseudoReturnOffset = currentOffset();
++    leaveNoPool();
++    return pseudoReturnOffset;
++#else
+     enterNoPool(2);
+     DebugOnly<uint32_t> offsetBeforePush = currentOffset();
+     Push(pc); // actually pushes $pc + 8.
+@@ -5295,6 +5306,7 @@
+ 
+     MOZ_ASSERT_IF(!oom(), pseudoReturnOffset - offsetBeforePush == 8);
+     return pseudoReturnOffset;
++#endif
+ }
+ 
+ // ===============================================================
+diff --git a/js/src/jit/arm/Architecture-arm.h b/js/src/jit/arm/Architecture-arm.h
+--- a/js/src/jit/arm/Architecture-arm.h
++++ b/js/src/jit/arm/Architecture-arm.h
+@@ -346,7 +346,9 @@
+     typedef Codes::Encoding Encoding;
+ 
+   protected:
+-    RegType kind : 2;
++    // uint32_t, not RegType: MSVC/clang-cl enum bitfields are signed, so UInt (2) and Int (3)
++    // read back as -2 and -1 and isUInt()/isSInt() were never true (retrofox)
++    uint32_t kind : 2;
+     // ARM doesn't have more than 32 registers. Don't take more bits than we'll
+     // need. Presently, we don't have plans to address the upper and lower
+     // halves of the double registers seprately, so 5 bits should suffice. If we
+diff --git a/js/src/jit/arm/Architecture-arm.cpp b/js/src/jit/arm/Architecture-arm.cpp
+--- a/js/src/jit/arm/Architecture-arm.cpp
++++ b/js/src/jit/arm/Architecture-arm.cpp
+@@ -5,12 +5,42 @@
+ 
+ #include "jit/arm/Architecture-arm.h"
+ 
+-#if !defined(JS_SIMULATOR_ARM) && !defined(__APPLE__)
++#if !defined(JS_SIMULATOR_ARM) && !defined(__APPLE__) && !defined(XP_WIN)
+ #include <elf.h>
+ #endif
+ 
++#if !defined(XP_WIN)
+ #include <fcntl.h>
+ #include <unistd.h>
++#endif
++
++#if defined(XP_WIN) && !defined(JS_SIMULATOR_ARM)
++// Windows on ARM (retrofox): kernel32's feature query, declared here rather than through
++// windows.h, which this unified source can't take
++extern "C" __declspec(dllimport) int __stdcall IsProcessorFeaturePresent(unsigned long aFeature);
++
++// The ARM EABI division helpers the backend calls when the CPU has no SDIV/UDIV (LSoftDivI,
++// LSoftUDivOrMod, SharedIC). Microsoft's ARM runtime has __rt_sdiv/__rt_udiv instead, with other
++// conventions, so define them as the simulator does: quotient in r0, remainder in r1 (an int64_t
++// return under AAPCS). Krait has SDIV/UDIV, so on the Lumia 820 these are a fallback only.
++extern "C" {
++MOZ_EXPORT int64_t
++__aeabi_idivmod(int x, int y)
++{
++    uint32_t lo = uint32_t(x / y);
++    uint32_t hi = uint32_t(x % y);
++    return (int64_t(hi) << 32) | lo;
++}
++
++MOZ_EXPORT int64_t
++__aeabi_uidivmod(int x, int y)
++{
++    uint32_t lo = uint32_t(x) / uint32_t(y);
++    uint32_t hi = uint32_t(x) % uint32_t(y);
++    return (int64_t(hi) << 32) | lo;
++}
++}
++#endif
+ 
+ #include "jit/arm/Assembler-arm.h"
+ #include "jit/RegisterSets.h"
+@@ -209,7 +239,15 @@
+           | HWCAP_FIXUP_FAULT;
+ #else
+ 
+-#if defined(__linux__)
++#if defined(XP_WIN)
++    // Windows on ARM requires ARMv7 with VFPv3-D32 and NEON, and uses the hard-float ABI
++    // (floats in VFP registers). Integer divide (SDIV/UDIV) is optional: ask (Krait, in the
++    // Lumia 820, has it). PF_ARM_DIVIDE_INSTRUCTION_AVAILABLE is 24.
++    flags = HWCAP_ARMv7 | HWCAP_VFP | HWCAP_VFPv3 | HWCAP_VFPv4 | HWCAP_VFPD32 | HWCAP_NEON |
++            HWCAP_USE_HARDFP_ABI;
++    if (IsProcessorFeaturePresent(24))
++        flags |= HWCAP_IDIVA | HWCAP_IDIVT;
++#elif defined(__linux__)
+     bool readAuxv = false;
+     int fd = open("/proc/self/auxv", O_RDONLY);
+     if (fd > 0) {
+diff --git a/js/src/jit/arm/Trampoline-arm.cpp b/js/src/jit/arm/Trampoline-arm.cpp
+--- a/js/src/jit/arm/Trampoline-arm.cpp
++++ b/js/src/jit/arm/Trampoline-arm.cpp
+@@ -20,6 +20,32 @@
+ 
+ using namespace js;
+ using namespace js::jit;
++
++// Pushes r0..r15 as STMDB sp!, {r0-r15} does (16 words, r0 at the lowest address).
++// retrofox: Thumb-2 can't store SP or PC in a multiple store, so on Windows on ARM it stores
++// r0-r12 with STM and lr, SP and the PC slot one by one. (A32 leaves the stored SP and PC
++// values UNKNOWN in this form, so nothing reads them.)
++static void
++PushAllGPRs(MacroAssembler& masm)
++{
++#if defined(XP_WIN) && !defined(JS_SIMULATOR_ARM)
++    masm.as_sub(sp, sp, Imm8(64));
++    masm.startDataTransferM(IsStore, sp, IA, NoWriteBack);
++    for (uint32_t i = 0; i <= 12; i++)
++        masm.transferReg(Register::FromCode(i));
++    masm.finishDataTransfer();
++    masm.as_dtr(IsStore, 32, Offset, lr, DTRAddr(sp, DtrOffImm(56)));
++    masm.as_add(ip, sp, Imm8(64));
++    masm.as_dtr(IsStore, 32, Offset, ip, DTRAddr(sp, DtrOffImm(52)));
++    masm.as_dtr(IsStore, 32, Offset, ip, DTRAddr(sp, DtrOffImm(60)));
++    masm.as_dtr(IsLoad, 32, Offset, ip, DTRAddr(sp, DtrOffImm(48)));
++#else
++    masm.startDataTransferM(IsStore, sp, DB, WriteBack);
++    for (uint32_t i = 0; i < Registers::Total; i++)
++        masm.transferReg(Register::FromCode(i));
++    masm.finishDataTransfer();
++#endif
++}
+ 
+ static const FloatRegisterSet NonVolatileFloatRegs =
+     FloatRegisterSet((1ULL << FloatRegisters::d8) |
+@@ -174,6 +200,21 @@
+     //
+     aasm->as_sub(r4, sp, O2RegImmShift(r1, LSL, 3));    // r4 = sp - argc*8
+     aasm->as_bic(r4, r4, Imm8(JitStackAlignment - 1));
++#if defined(XP_WIN) && !defined(JS_SIMULATOR_ARM)
++    {
++        // retrofox: Windows grows a thread's stack one guard page at a time, and the copy below
++        // writes the lowest argument first: with many arguments (f.apply on a big array) that
++        // lands beyond the guard page and faults. Touch each page from sp down to r4 first, as
++        // __chkstk does for C++ frames.
++        Label probe;
++        masm.movePtr(sp, r6);
++        masm.bind(&probe);
++        aasm->as_sub(r6, r6, Imm8(4096));
++        aasm->as_dtr(IsLoad, 32, Offset, r7, DTRAddr(r6, DtrOffImm(0)));
++        aasm->as_cmp(r6, O2Reg(r4));
++        aasm->as_b(&probe, Assembler::Above);
++    }
++#endif
+     // r4 is now the aligned on the bottom of the list of arguments.
+     static_assert(sizeof(JitFrameLayout) % JitStackAlignment == 0,
+       "No need to consider the JitFrameLayout for aligning the stack");
+@@ -206,12 +247,19 @@
+     masm.ma_sub(r8, sp, r8);
+     masm.makeFrameDescriptor(r8, JitFrame_Entry, JitFrameLayout::Size());
+ 
++#if defined(XP_WIN) && !defined(JS_SIMULATOR_ARM)
++    // retrofox: Thumb-2 has no STMIB; three stores do the same (no writeback)
++    masm.as_dtr(IsStore, 32, Offset, r8, DTRAddr(sp, DtrOffImm(4)));   // descriptor
++    masm.as_dtr(IsStore, 32, Offset, r9, DTRAddr(sp, DtrOffImm(8)));   // callee token
++    masm.as_dtr(IsStore, 32, Offset, r10, DTRAddr(sp, DtrOffImm(12))); // actual arguments
++#else
+     masm.startDataTransferM(IsStore, sp, IB, NoWriteBack);
+                            // [sp]    = return address (written later)
+     masm.transferReg(r8);  // [sp',4] = descriptor, argc*8+20
+     masm.transferReg(r9);  // [sp',8]  = callee token
+     masm.transferReg(r10); // [sp',12]  = actual arguments
+     masm.finishDataTransfer();
++#endif
+ 
+     Label returnLabel;
+     if (type == EnterJitBaseline) {
+@@ -241,7 +289,14 @@
+             AutoForbidPools afp(&masm, 5);
+             Label skipJump;
+             masm.mov(pc, scratch);
++#if defined(XP_WIN) && !defined(JS_SIMULATOR_ARM)
++            // retrofox: every instruction is an 8-byte slot and pc reads as this slot + 8
++            // (the next slot); the jump to returnLabel is three slots further. +1: the
++            // address is later loaded into pc, and the code is Thumb-2.
++            masm.addPtr(Imm32(3 * 8 + 1), scratch);
++#else
+             masm.addPtr(Imm32(2 * sizeof(uint32_t)), scratch);
++#endif
+             masm.storePtr(scratch, Address(sp, 0));
+             masm.jump(&skipJump);
+             masm.jump(&returnLabel);
+@@ -262,7 +317,9 @@
+         masm.ma_lsl(Imm32(3), numStackValues, scratch);
+         masm.subPtr(scratch, framePtr);
+         {
+-            masm.ma_sub(sp, Imm32(WINDOWS_BIG_FRAME_TOUCH_INCREMENT), scratch);
++            // (ARM has no ma_sub(Register, Imm32, Register) without an assembler scratch: copy, then subtract)
++            masm.mov(sp, scratch);
++            masm.subPtr(Imm32(WINDOWS_BIG_FRAME_TOUCH_INCREMENT), scratch);
+ 
+             Label touchFrameLoop;
+             Label touchFrameLoopEnd;
+@@ -400,12 +457,9 @@
+     // be aligned, and there is no good reason to automatically align it with a
+     // call to setupUnalignedABICall.
+     masm.as_bic(sp, sp, Imm8(7));
+-    masm.startDataTransferM(IsStore, sp, DB, WriteBack);
+     // We don't have to push everything, but this is likely easier.
+     // Setting regs_.
+-    for (uint32_t i = 0; i < Registers::Total; i++)
+-        masm.transferReg(Register::FromCode(i));
+-    masm.finishDataTransfer();
++    PushAllGPRs(masm);
+ 
+     // Since our datastructures for stack inspection are compile-time fixed,
+     // if there are only 16 double registers, then we need to reserve
+@@ -608,12 +662,9 @@
+     // everything.
+     // sp % 8 == 0
+ 
+-    masm.startDataTransferM(IsStore, sp, DB, WriteBack);
+     // We don't have to push everything, but this is likely easier.
+     // Setting regs_.
+-    for (uint32_t i = 0; i < Registers::Total; i++)
+-        masm.transferReg(Register::FromCode(i));
+-    masm.finishDataTransfer();
++    PushAllGPRs(masm);
+ 
+     ScratchRegisterScope scratch(masm);
+ 
+diff --git a/js/src/jit/ExecutableAllocator.h b/js/src/jit/ExecutableAllocator.h
+--- a/js/src/jit/ExecutableAllocator.h
++++ b/js/src/jit/ExecutableAllocator.h
+@@ -63,6 +63,15 @@
+ #endif
+ #endif
+ 
++#if defined(JS_CODEGEN_ARM) && defined(XP_WIN)
++namespace js {
++namespace jit {
++// FlushInstructionCache for Windows on ARM (ExecutableAllocator.cpp; windows.h stays out of here)
++void WinArmFlushICache(void* code, size_t size);
++} // namespace jit
++} // namespace js
++#endif
++
+ #if defined(__linux__) &&                                             \
+      (defined(JS_CODEGEN_MIPS32) || defined(JS_CODEGEN_MIPS64)) &&    \
+      !defined(JS_CODEGEN_LOONGARCH64) &&                                  \
+@@ -258,6 +267,13 @@
+     static void cacheFlush(void* code, size_t size)
+     {
+         __clear_cache(code, reinterpret_cast<char*>(code) + size);
++    }
++#elif defined(JS_CODEGEN_ARM) && defined(XP_WIN)
++    // Windows on ARM (retrofox): FlushInstructionCache, which jit/execprobe showed makes freshly
++    // written Thumb-2 code run on the Lumia 820
++    static void cacheFlush(void* code, size_t size)
++    {
++        WinArmFlushICache(code, size);
+     }
+ #elif defined(JS_CODEGEN_ARM) && defined(__linux__) && defined(__GNUC__)
+     static void cacheFlush(void* code, size_t size)
+diff --git a/js/src/jit/ExecutableAllocator.cpp b/js/src/jit/ExecutableAllocator.cpp
+--- a/js/src/jit/ExecutableAllocator.cpp
++++ b/js/src/jit/ExecutableAllocator.cpp
+@@ -29,7 +29,19 @@
+ #include "jit/JitCompartment.h"
+ #include "js/MemoryMetrics.h"
+ 
++#if defined(JS_CODEGEN_ARM) && defined(XP_WIN)
++#include <windows.h>
++#endif
++
+ using namespace js::jit;
++
++#if defined(JS_CODEGEN_ARM) && defined(XP_WIN)
++void
++js::jit::WinArmFlushICache(void* code, size_t size)
++{
++    ::FlushInstructionCache(::GetCurrentProcess(), code, size);
++}
++#endif
+ 
+ ExecutablePool::~ExecutablePool()
+ {
+diff --git a/js/src/jit/IonCode.h b/js/src/jit/IonCode.h
+--- a/js/src/jit/IonCode.h
++++ b/js/src/jit/IonCode.h
+@@ -131,7 +131,12 @@
+     }
+ 
+     template <typename T> T as() const {
++#if defined(JS_CODEGEN_ARM) && defined(XP_WIN) && !defined(JS_SIMULATOR_ARM)
++        // retrofox: JIT code is Thumb-2 on Windows on ARM; calling it needs bit 0 set
++        return JS_DATA_TO_FUNC_PTR(T, raw() + 1);
++#else
+         return JS_DATA_TO_FUNC_PTR(T, raw());
++#endif
+     }
+ 
+     void copyFrom(MacroAssembler& masm);
+diff --git a/js/src/jit/JitFrames.h b/js/src/jit/JitFrames.h
+--- a/js/src/jit/JitFrames.h
++++ b/js/src/jit/JitFrames.h
+@@ -375,12 +375,24 @@
+     void setHasCachedSavedFrame() {
+         descriptor_ |= HASCACHEDSAVEDFRAME_BIT;
+     }
++#if defined(JS_CODEGEN_ARM) && defined(XP_WIN) && !defined(JS_SIMULATOR_ARM)
++    // retrofox: JIT code is Thumb-2, so a stored return address has bit 0 set. Readers
++    // get the code address (matching the offsets the assembler recorded); writers store
++    // it back as Thumb, since it is later loaded into pc.
++    uint8_t* returnAddress() const {
++        return reinterpret_cast<uint8_t*>(uintptr_t(returnAddress_) & ~uintptr_t(1));
++    }
++    void setReturnAddress(uint8_t* addr) {
++        returnAddress_ = addr ? reinterpret_cast<uint8_t*>(uintptr_t(addr) | 1) : addr;
++    }
++#else
+     uint8_t* returnAddress() const {
+         return returnAddress_;
+     }
+     void setReturnAddress(uint8_t* addr) {
+         returnAddress_ = addr;
+     }
++#endif
+ };
+ 
+ class JitFrameLayout : public CommonFrameLayout
+diff --git a/js/src/jit/BaselineJIT.cpp b/js/src/jit/BaselineJIT.cpp
+--- a/js/src/jit/BaselineJIT.cpp
++++ b/js/src/jit/BaselineJIT.cpp
+@@ -752,6 +752,10 @@
+ BaselineICEntry&
+ BaselineScript::icEntryFromReturnAddress(uint8_t* returnAddr)
+ {
++#if defined(JS_CODEGEN_ARM) && defined(XP_WIN) && !defined(JS_SIMULATOR_ARM)
++    // retrofox: an lr taken straight from Thumb-2 code has bit 0 set
++    returnAddr = reinterpret_cast<uint8_t*>(uintptr_t(returnAddr) & ~uintptr_t(1));
++#endif
+     MOZ_ASSERT(returnAddr > method_->raw());
+     MOZ_ASSERT(returnAddr < method_->raw() + method_->instructionsSize());
+     CodeOffset offset(returnAddr - method_->raw());
+diff --git a/js/src/jit/Ion.cpp b/js/src/jit/Ion.cpp
+--- a/js/src/jit/Ion.cpp
++++ b/js/src/jit/Ion.cpp
+@@ -1216,6 +1216,9 @@
+     JitSpew(JitSpew_IonInvalidate, "IonScript %p has method %p raw %p", (void*) this, (void*)
+             method(), method()->raw());
+ 
++#if defined(JS_CODEGEN_ARM) && defined(XP_WIN) && !defined(JS_SIMULATOR_ARM)
++    retAddr = reinterpret_cast<uint8_t*>(uintptr_t(retAddr) & ~uintptr_t(1));   // Thumb bit
++#endif
+     MOZ_ASSERT(containsCodeAddress(retAddr));
+     uint32_t disp = retAddr - method()->raw();
+     return getOsiIndex(disp);
+diff --git a/js/src/wasm/WasmSignalHandlers.cpp b/js/src/wasm/WasmSignalHandlers.cpp
+--- a/js/src/wasm/WasmSignalHandlers.cpp
++++ b/js/src/wasm/WasmSignalHandlers.cpp
+@@ -93,7 +93,12 @@
+ # define R12_sig(p) ((p)->R12)
+ # define R13_sig(p) ((p)->R13)
+ # define R14_sig(p) ((p)->R14)
+-# define R15_sig(p) ((p)->R15)
++# if defined(_M_ARM)
++// Windows on ARM (retrofox): the CONTEXT names the program counter Pc
++#  define R15_sig(p) ((p)->Pc)
++# else
++#  define R15_sig(p) ((p)->R15)
++# endif
+ #elif defined(__OpenBSD__)
+ # define XMM_sig(p,i) ((p)->sc_fpstate->fx_xmm[i])
+ # define EIP_sig(p) ((p)->sc_eip)
+diff --git a/js/src/irregexp/RegExpEngine.cpp b/js/src/irregexp/RegExpEngine.cpp
+--- a/js/src/irregexp/RegExpEngine.cpp
++++ b/js/src/irregexp/RegExpEngine.cpp
+@@ -1384,7 +1384,7 @@
+ 
+     InputOutputData data(chars, chars + length, start, matches, endIndex);
+ 
+-    RegExpCodeSignature function = reinterpret_cast<RegExpCodeSignature>(codeBlock->raw());
++    RegExpCodeSignature function = codeBlock->as<RegExpCodeSignature>();
+ 
+     {
+         JS::AutoSuppressGCAnalysis nogc;
+diff --git a/js/src/vm/UnboxedObject.cpp b/js/src/vm/UnboxedObject.cpp
+--- a/js/src/vm/UnboxedObject.cpp
++++ b/js/src/vm/UnboxedObject.cpp
+@@ -679,7 +679,7 @@
+ 
+         typedef JSObject* (*ConstructorCodeSignature)(IdValuePair*, NewObjectKind);
+         ConstructorCodeSignature function =
+-            reinterpret_cast<ConstructorCodeSignature>(layout.constructorCode()->raw());
++            layout.constructorCode()->as<ConstructorCodeSignature>();
+ 
+         JSObject* obj;
+         {
+diff --git a/modules/libpref/init/all.js b/modules/libpref/init/all.js
+--- a/modules/libpref/init/all.js
++++ b/modules/libpref/init/all.js
+@@ -1235,11 +1235,13 @@
+ pref("javascript.options.strict.debug",     false);
+ #endif
+ pref("javascript.options.unboxed_objects",  false);
+-pref("javascript.options.baselinejit",      true);
+-pref("javascript.options.ion",              true);
++// retrofox: the JIT is off unless the app's "Faster JavaScript" setting is on (rfxengine --jit
++// then turns on Baseline and native regexp); Ion, asm.js and wasm stay off on the phone
++pref("javascript.options.baselinejit",      false);
++pref("javascript.options.ion",              false);
+ pref("javascript.options.ion.inlining",     true);
+-pref("javascript.options.asmjs",            true);
+-pref("javascript.options.wasm",             true);
++pref("javascript.options.asmjs",            false);
++pref("javascript.options.wasm",             false);
+ // wasm jit crashes in 32bit builds because of 64bit casts so
+ // only enable it by default for 64bit builds
+ #ifdef HAVE_64BIT_BUILD
+@@ -1247,7 +1249,7 @@
+ #else
+ pref("javascript.options.wasm_baselinejit", false);
+ #endif
+-pref("javascript.options.native_regexp",    true);
++pref("javascript.options.native_regexp",    false);
+ pref("javascript.options.parallel_parsing", true);
+ // asyncstack is used for debugging promises in devtools.
+ pref("javascript.options.asyncstack",       false);

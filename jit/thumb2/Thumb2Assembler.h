@@ -48,6 +48,7 @@ public:
     }
     size_t size() const { return mSize; }
     void clear() { mSize = 0; }
+    void pop_back() { if (mSize) mSize--; }
     T* data() { return mData; }
     const T* data() const { return mData; }
     T& operator[](size_t i) { return mData[i]; }

@@ -1,0 +1,167 @@
+diff --git a/layout/style/CSSStyleSheet.cpp b/layout/style/CSSStyleSheet.cpp
+index 0cf4584..a0a7821 100644
+--- a/layout/style/CSSStyleSheet.cpp
++++ b/layout/style/CSSStyleSheet.cpp
+@@ -298,6 +298,11 @@ nsMediaExpression::Matches(nsPresContext *aPresContext,
+       return actual.GetIntValue() != 0;
+     if (actual.IsLengthUnit())
+       return actual.GetFloatValue() != 0;
++    // retrofox: bare (prefers-reduced-motion) asks "is motion reduced?"; "no-preference" is
++    // its false value (Media Queries 5, evaluating in a boolean context)
++    if (actual.GetUnit() == eCSSUnit_Enumerated &&
++        *mFeature->mName == nsGkAtoms::prefers_reduced_motion)
++      return actual.GetIntValue() != NS_STYLE_PREFERS_FULL_MOTION;
+     return true;
+   }
+ 
+diff --git a/layout/style/nsCSSParser.cpp b/layout/style/nsCSSParser.cpp
+index 8fc9e51..77cfd95 100644
+--- a/layout/style/nsCSSParser.cpp
++++ b/layout/style/nsCSSParser.cpp
+@@ -1037,6 +1037,8 @@ protected:
+   bool ParseMediaQuery(eMediaQueryType aMode, nsMediaQuery **aQuery,
+                        bool *aHitStop);
+   bool ParseMediaQueryExpression(nsMediaQuery* aQuery);
++  bool ParseMediaQueryValueFirstRange(nsMediaQuery* aQuery);
++  bool ParseMediaRangeOperator(char16_t& aSymbol, bool& aInclusive);
+   void ProcessImport(const nsString& aURLSpec,
+                      nsMediaList* aMedia,
+                      const nsString& aLayerName,
+@@ -4101,6 +4103,110 @@ CSSParserImpl::GatherMedia(nsMediaList* aMedia,
+   return true;
+ }
+ 
++// retrofox: "<", "<=", ">", ">=" or "=" in a media query range
++bool
++CSSParserImpl::ParseMediaRangeOperator(char16_t& aSymbol, bool& aInclusive)
++{
++  if (!GetToken(true)) {
++    return false;
++  }
++  if (!mToken.IsSymbol('<') && !mToken.IsSymbol('>') && !mToken.IsSymbol('=')) {
++    UngetToken();
++    return false;
++  }
++  aSymbol = mToken.mSymbol;
++  aInclusive = aSymbol == '=';
++  if (aSymbol != '=' && GetToken(false)) {
++    if (mToken.IsSymbol('=')) {
++      aInclusive = true;
++    } else {
++      UngetToken();
++    }
++  }
++  return true;
++}
++
++// retrofox: Media Queries 4 range forms that start with the value, for length features:
++// (A < width), (A <= width < B), (B > width >= A). Each side becomes one expression of the
++// query (they all have to match).
++bool
++CSSParserImpl::ParseMediaQueryValueFirstRange(nsMediaQuery* aQuery)
++{
++  nsCSSValue first;
++  {
++    AutoRestore<bool> autoRestore(mCalcAllowsTypedArithmetic);
++    mCalcAllowsTypedArithmetic = true;
++    if (!ParseSingleTokenNonNegativeVariant(first, VARIANT_LCALC, nullptr)) {
++      REPORT_UNEXPECTED(PEMQExpectedFeatureValue);
++      SkipUntil(')');
++      return false;
++    }
++  }
++  char16_t op1;
++  bool inclusive1;
++  if (!ParseMediaRangeOperator(op1, inclusive1) || !GetToken(true) ||
++      mToken.mType != eCSSToken_Ident) {
++    REPORT_UNEXPECTED(PEMQExpectedFeatureName);
++    SkipUntil(')');
++    return false;
++  }
++  nsContentUtils::ASCIIToLower(mToken.mIdent);
++  nsCOMPtr<nsIAtom> atom = NS_Atomize(mToken.mIdent);
++  const nsMediaFeature* feature = nsMediaFeatures::features;
++  for (; feature->mName; ++feature) {
++    if (*(feature->mName) == atom && !feature->mReqFlags) {
++      break;
++    }
++  }
++  if (!feature->mName || feature->mRangeType != nsMediaFeature::eMinMaxAllowed ||
++      feature->mValueType != nsMediaFeature::eLength) {
++    REPORT_UNEXPECTED(PEMQExpectedFeatureName);
++    SkipUntil(')');
++    return false;
++  }
++  // "A < width" is "width > A"
++  nsMediaExpression* expr = aQuery->NewExpression();
++  expr->mFeature = feature;
++  expr->mValue = first;
++  expr->mRange = op1 == '<' ? (inclusive1 ? nsMediaExpression::eMin
++                                          : nsMediaExpression::eMinExclusive)
++               : op1 == '>' ? (inclusive1 ? nsMediaExpression::eMax
++                                          : nsMediaExpression::eMaxExclusive)
++               : nsMediaExpression::eEqual;
++  if (ExpectSymbol(')', true)) {
++    return true;
++  }
++  char16_t op2;
++  bool inclusive2;
++  if (op1 == '=' || !ParseMediaRangeOperator(op2, inclusive2) || op2 != op1) {
++    REPORT_UNEXPECTED(PEMQExpectedFeatureValue);
++    SkipUntil(')');
++    return false;
++  }
++  nsMediaExpression* expr2 = aQuery->NewExpression();
++  expr2->mFeature = feature;
++  {
++    AutoRestore<bool> autoRestore(mCalcAllowsTypedArithmetic);
++    mCalcAllowsTypedArithmetic = true;
++    if (!ParseSingleTokenNonNegativeVariant(expr2->mValue, VARIANT_LCALC, nullptr)) {
++      REPORT_UNEXPECTED(PEMQExpectedFeatureValue);
++      SkipUntil(')');
++      return false;
++    }
++  }
++  // "width < B" as written
++  expr2->mRange = op2 == '<' ? (inclusive2 ? nsMediaExpression::eMax
++                                           : nsMediaExpression::eMaxExclusive)
++                             : (inclusive2 ? nsMediaExpression::eMin
++                                           : nsMediaExpression::eMinExclusive);
++  if (!ExpectSymbol(')', true)) {
++    REPORT_UNEXPECTED(PEMQExpectedFeatureValue);
++    SkipUntil(')');
++    return false;
++  }
++  return true;
++}
++
+ bool
+ CSSParserImpl::ParseMediaQueryExpression(nsMediaQuery* aQuery)
+ {
+@@ -4113,6 +4219,11 @@ CSSParserImpl::ParseMediaQueryExpression(nsMediaQuery* aQuery)
+     return false;
+   }
+   if (eCSSToken_Ident != mToken.mType) {
++    // retrofox: Media Queries 4 ranges with the value first: (40em <= width < 64em)
++    if (mToken.mType == eCSSToken_Dimension || mToken.mType == eCSSToken_Number) {
++      UngetToken();
++      return ParseMediaQueryValueFirstRange(aQuery);
++    }
+     REPORT_UNEXPECTED_TOKEN(PEMQExpectedFeatureName);
+     UngetToken();
+     SkipUntil(')');
+diff --git a/layout/style/nsMediaFeatures.cpp b/layout/style/nsMediaFeatures.cpp
+index 80acff0..d2d9c36 100644
+--- a/layout/style/nsMediaFeatures.cpp
++++ b/layout/style/nsMediaFeatures.cpp
+@@ -616,7 +616,9 @@ GetPrefersMotion(nsPresContext* aPresContext, const nsMediaFeature* aFeature,
+                           eCSSUnit_Enumerated);
+       break;
+     default:
+-      aResult.Reset();
++      // retrofox: "no-preference" has to match when motion isn't reduced (an empty value
++      // matched neither keyword, so sites gating animations on it never ran them)
++      aResult.SetIntValue(NS_STYLE_PREFERS_FULL_MOTION, eCSSUnit_Enumerated);
+   }
+   return NS_OK;
+ }

@@ -72,7 +72,8 @@ static int Pump(int ms)
   DWORD until = GetTickCount() + ms;
   for (;;) {
     int left = (int)(until - GetTickCount());
-    if (left < 0) left = 0;
+    /* Time's up: return even if the engine keeps sending (a steady stream kept select ready) */
+    if (left <= 0) return 1;
     fd_set r; FD_ZERO(&r); FD_SET(sSock, &r);
     struct timeval tv = { left / 1000, (left % 1000) * 1000 };
     int n = select(0, &r, NULL, NULL, &tv);
@@ -110,6 +111,11 @@ static int Pump(int ms)
              (int32_t)rd32(p + 20), (int32_t)rd32(p + 24), p[28] ? " (inner box)" : "");
     } else if (type == 6) {
       printf("%7.2f tabs %s\n", Now(), (char*)p);
+    } else if (type == 10 && len >= 11) {       /* FIELD */
+      printf("%7.2f field at %d,%d %dx%d font %u%s%s%.*s%s\n", Now(), (int16_t)rd16(p), (int16_t)rd16(p + 2),
+             (int16_t)rd16(p + 4), (int16_t)rd16(p + 6), rd16(p + 8), (p[10] & 1) ? " password" : "",
+             (p[10] & 2) ? " text \"" : "", (p[10] & 2) ? (int)(len - 11) : 0, (const char*)p + 11,
+             (p[10] & 2) ? "\"" : "");
     } else if (type == 7 && len >= 1) {
       static const char* names[] = { "none", "undecided", "browser scrolls", "page handles it" };
       printf("%7.2f gesture: %s\n", Now(), p[0] < 4 ? names[p[0]] : "?");

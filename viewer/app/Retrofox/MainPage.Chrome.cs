@@ -373,6 +373,7 @@ namespace Retrofox
             TabsPivot.SelectedIndex = 0;
             TabsPage.Visibility = Visibility.Visible;
             PageArea.Visibility = Visibility.Collapsed;   // nothing of the page under the status bar
+            TurnstileIn(TabsPage);
         }
 
         void ShowTabs()
@@ -396,6 +397,7 @@ namespace Retrofox
             }
             TabsPage.Visibility = Visibility.Collapsed;
             PageArea.Visibility = Visibility.Visible;
+            TurnstileBack(PageArea, BottomBar);
             FocusSink.Focus(FocusState.Programmatic);
             return true;
         }
@@ -570,6 +572,12 @@ namespace Retrofox
             "Retrofox is an independent project. It is not made, endorsed or supported by Mozilla. " +
             "Mozilla and Firefox are trademarks of the Mozilla Foundation.";
 
+        // Faster JavaScript (experimental): the engine reads it at start (rfxengine --jit)
+        void JitSwitch_Toggled(object sender, RoutedEventArgs e)
+        {
+            InAppEngine.JitSetting = JitSwitch.IsOn;
+        }
+
         void Licenses_Click(object sender, RoutedEventArgs e)
         {
             CloseSheet();
@@ -600,6 +608,7 @@ namespace Retrofox
             else
             {
                 HomeBox.Text = HomePage;
+                JitSwitch.IsOn = InAppEngine.JitSetting;
                 var v = Package.Current.Id.Version;
                 AboutText.Text = "Retrofox " + v.Major + "." + v.Minor + "." + v.Build +
                                  "\nA web browser for Windows Phone 8.1.\n\n" + AboutLegal;
@@ -609,6 +618,7 @@ namespace Retrofox
             SheetEmpty.Visibility = items != null && items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             Sheet.Visibility = Visibility.Visible;
             PageArea.Visibility = Visibility.Collapsed;   // nothing of the page under the status bar
+            TurnstileIn(Sheet);
         }
 
         bool CloseSheet()
@@ -617,6 +627,7 @@ namespace Retrofox
                 return false;
             Sheet.Visibility = Visibility.Collapsed;
             PageArea.Visibility = Visibility.Visible;
+            TurnstileBack(PageArea, BottomBar);
             _sheet = null;
             FocusSink.Focus(FocusState.Programmatic);
             return true;

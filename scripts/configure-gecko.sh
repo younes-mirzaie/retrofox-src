@@ -8,7 +8,8 @@
 # plus the JIT (SpiderMonkey's ARM JIT emits A32 code; Windows on ARM wants Thumb-2).
 set -e
 source /c/rfx/retrofox/scripts/phone-env.sh
-OBJ=/c/rfx/obj-gecko
+# JIT=1: the Baseline JIT build (notes/jit-thumb2-plan.md, M4) in its own object folder
+if [ "$JIT" = 1 ]; then OBJ=${OBJ:-/c/rfx/obj-gecko-jit}; ION=--enable-ion; else OBJ=${OBJ:-/c/rfx/obj-gecko}; ION=--disable-ion; fi
 
 generate_configure "$SRC"
 generate_configure "$SRC/js/src"
@@ -27,7 +28,7 @@ python3 "$SRC/configure.py" \
   --disable-debug \
   --disable-tests \
   --disable-jemalloc \
-  --disable-ion \
+  $ION \
   --disable-ctypes \
   --disable-accessibility \
   --disable-npapi \

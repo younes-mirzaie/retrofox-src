@@ -18,7 +18,7 @@
 namespace rfxview {
 
 enum : uint16_t {
-    kWelcome = 1, kFrame = 2, kState = 3, kFocus = 4, kScrollInfo = 5, kTabs = 6, kGesture = 7, kStrip = 8, kFixed = 9,
+    kWelcome = 1, kFrame = 2, kState = 3, kFocus = 4, kScrollInfo = 5, kTabs = 6, kGesture = 7, kStrip = 8, kFixed = 9, kField = 10,
     kHello = 100, kNavigate = 101, kCommand = 102, kPointer = 103,
     kScroll = 104, kKey = 105, kText = 106, kResize = 107, kFrameAck = 108, kLog = 109,
     kTab = 110
@@ -115,6 +115,10 @@ public:
     // in surface pixels, so the app keeps them in place while it moves the page (FIXED). Sent when
     // it changes.
     void SendFixed(const std::vector<int32_t>& rects);
+    // The focused text field (FIELD): where it is on screen (surface pixels), its font size, and
+    // its text when it has just been focused (aText null: only the place changed). Flags: 1 password
+    void SendField(int32_t x, int32_t y, int32_t w, int32_t h, int32_t fontPx, uint8_t flags,
+                   const std::string* text);
     // Frames the app hasn't acknowledged yet (strips wait until it has caught up)
     bool FramesInFlight() const { return mSerial != mAcked; }
     // Sends the scroll state if it changed, tagged with the frame that shows it (the frame

@@ -72,6 +72,7 @@ namespace Retrofox
         {
             this.InitializeComponent();
             this.NavigationCacheMode = NavigationCacheMode.Required;
+            HookMenuFeedback();
             _retryTimer.Tick += (s, e) => { var t = ConnectAsync(); };
             HardwareButtons.BackPressed += HardwareButtons_BackPressed;
             Windows.ApplicationModel.DataTransfer.DataTransferManager.GetForCurrentView().DataRequested += Share_DataRequested;
@@ -114,6 +115,25 @@ namespace Retrofox
                 Navigate(url);
             else
                 _lastUrl = url;     // opened once the engine is up (AfterEngineCameBack / home)
+        }
+
+        // Another app opened retrofox:<http(s) address> (App.OnActivated): the page opens in a new
+        // tab, now or once the engine is up. Retrobird uses it for Microsoft's sign-in page, whose
+        // redirect to retrobird:// then goes back to Retrobird.
+        string _pendingNewTab;
+
+        public void OpenInNewTab(string url)
+        {
+            if (string.IsNullOrEmpty(url))
+                return;
+            if (_engine != null && !_restartRequested)
+            {
+                var t = _engine.SendTab(EngineConnection.TabNew, 0, url);
+            }
+            else
+            {
+                _pendingNewTab = url;
+            }
         }
 
         // ---- Connection ----
@@ -206,6 +226,14 @@ namespace Retrofox
                         Navigate(HomePage);     // the fresh engine opens the default home page
                 }
                 _engineWasUp = false;
+                // A retrofox: link that arrived before the engine was up (cold start). Not while
+                // a fresh engine is being started: it opens once that one connects.
+                if (_pendingNewTab != null && !_restartRequested)
+                {
+                    string u = _pendingNewTab;
+                    _pendingNewTab = null;
+                    var tn = engine.SendTab(EngineConnection.TabNew, 0, u);
+                }
             }
             else
             {
@@ -529,6 +557,7 @@ namespace Retrofox
             CountBlit(StatNow() - blitStart);
             TakeScrollInfo();
             UpdateFixedLayer();
+            SamplePageColor();
             if (serial != 0 && _engine != null)
             {
                 var t = _engine.SendFrameAck(serial);
@@ -606,6 +635,8 @@ namespace Retrofox
             PageShift.Y = -dy / _scale;
             PlaceStrips(s, dx, dy);
             UpdateFixedVisibility();
+            if (_field != null)
+                PlaceFieldBox();
         }
 
         // ---- Page state ----
@@ -641,10 +672,31 @@ namespace Retrofox
             string url = ToUrl(UrlBox.Text);
             if (url.Length == 0)
                 return;
+            if (url.Equals("about:jitprobe", StringComparison.OrdinalIgnoreCase))
+            {
+                RunExecProbe();
+                return;
+            }
             UrlBox.Text = url;
             FocusSink.Focus(FocusState.Programmatic);   // hides the keyboard
             _loading = true;    // until the engine says otherwise: it may go down loading it
             Navigate(url);
+        }
+
+        // about:jitprobe: JIT step 0 in the app's own process. The result goes to the engine's
+        // log (LOG) and shows in a dialog.
+        async void RunExecProbe()
+        {
+            FocusSink.Focus(FocusState.Programmatic);
+            string result = InAppEngine.ExecProbe();
+            if (_engine != null)
+                foreach (var line in result.Split('\n'))
+                    if (line.Length > 0) { var t = _engine.SendLog("jitprobe (app): " + line); }
+            try
+            {
+                await new Windows.UI.Popups.MessageDialog(result, "JIT probe").ShowAsync();
+            }
+            catch (Exception) { }
         }
 
         static string ToUrl(string text)
@@ -888,10 +940,14 @@ namespace Retrofox
                 bool ok = KeyboardSink.Focus(FocusState.Programmatic);
                 AppLog("keyboard on: focus " + (ok ? "taken" : "REFUSED") + ", state " + KeyboardSink.FocusState);
             }
-            else if (KeyboardSink.FocusState != FocusState.Unfocused)
+            else
             {
-                AppLog("keyboard off");
-                FocusSink.Focus(FocusState.Programmatic);
+                HideFieldBox();
+                if (KeyboardSink.FocusState != FocusState.Unfocused)
+                {
+                    AppLog("keyboard off");
+                    FocusSink.Focus(FocusState.Programmatic);
+                }
             }
         }
 
@@ -917,6 +973,8 @@ namespace Retrofox
 
         void KeyboardSink_GotFocus(object sender, RoutedEventArgs e)
         {
+            if (_fieldShown)
+                return;     // already holds the field's text (FIELD came first)
             _clearingSink = true;
             KeyboardSink.Text = "";
             _clearingSink = false;

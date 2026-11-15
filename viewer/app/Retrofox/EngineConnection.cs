@@ -35,6 +35,15 @@ namespace Retrofox
         public int[] Rects;
     }
 
+    // FIELD: the focused text field on the surface (surface pixels), its font size, and its text
+    // when it has just been focused (Text null: only its place changed)
+    public sealed class FieldMessage
+    {
+        public int X, Y, Width, Height, FontPx;
+        public bool Password;
+        public string Text;
+    }
+
     public sealed class ScrollInfo
     {
         public uint Serial;              // the frame that shows this
@@ -49,7 +58,7 @@ namespace Retrofox
         public const ushort Version = 1;
 
         // Message types
-        const ushort Welcome = 1, Frame = 2, State = 3, Focus = 4, Scroll_ = 5, Tabs = 6, Gesture = 7, Strip = 8, Fixed = 9;
+        const ushort Welcome = 1, Frame = 2, State = 3, Focus = 4, Scroll_ = 5, Tabs = 6, Gesture = 7, Strip = 8, Fixed = 9, Field = 10;
         const ushort Hello = 100, Navigate = 101, Command = 102, Pointer = 103,
                      Scroll = 104, Key = 105, Text = 106, Resize = 107, FrameAck = 108, Log = 109, Tab = 110;
         const uint MaxPayload = 16 * 1024 * 1024;
@@ -75,6 +84,7 @@ namespace Retrofox
         public event Action<byte> GestureReceived;
         public event Action<StripMessage> StripReceived;
         public event Action<FixedMessage> FixedReceived;
+        public event Action<FieldMessage> FieldReceived;
         public const byte GestureNone = 0, GestureUndecided = 1, GestureBrowser = 2, GesturePage = 3;
         public event Action Disconnected;
 
@@ -219,6 +229,20 @@ namespace Retrofox
                     for (int i = 0; i < n * 4; i++)
                         rects[i] = (short)Get16(p, 4 + i * 2);
                     fx(new FixedMessage { Serial = Get32(p, 0), Rects = rects });
+                    break;
+                case Field:
+                    var fd = FieldReceived;
+                    if (fd == null || p.Length < 11) return;
+                    fd(new FieldMessage
+                    {
+                        X = (short)Get16(p, 0),
+                        Y = (short)Get16(p, 2),
+                        Width = (short)Get16(p, 4),
+                        Height = (short)Get16(p, 6),
+                        FontPx = Get16(p, 8),
+                        Password = (p[10] & 1) != 0,
+                        Text = (p[10] & 2) != 0 ? Encoding.UTF8.GetString(p, 11, p.Length - 11) : null,
+                    });
                     break;
                 case Tabs:
                     var th = TabsReceived;
